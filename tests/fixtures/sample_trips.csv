@@ -1,0 +1,10 @@
+ride_id,rideable_type,started_at,ended_at,start_station_name,start_station_id,end_station_name,end_station_id,start_lat,start_lng,end_lat,end_lng,member_casual
+R001,classic_bike,2025-05-01 08:00:00,2025-05-01 08:15:00,W 17 St & 8 Ave,116,E 118 St & Park Ave,3492,40.7417,-74.0014,40.8005,-73.9419,member
+R002,electric_bike,2025-05-01 09:00:00,2025-05-01 09:05:30,Graham Ave & Withers St,3094,27 Ave & 9 St,3621,40.7169,-73.9448,40.7739,-73.9309,casual
+R003,docked_bike,2025-05-01 10:00:00,2025-05-01 10:30:00,St Nicholas Ave & Manhattan Ave,3508,W 17 St & 8 Ave,116,40.8097,-73.9531,40.7417,-74.0014,member
+R004,classic_bike,2025-05-01 11:00:00,2025-05-01 11:00:00,E 118 St & Park Ave,3492,Graham Ave & Withers St,3094,40.8005,-73.9419,40.7169,-73.9448,casual
+R005,classic_bike,2025-05-01 12:30:00,2025-05-01 12:00:00,27 Ave & 9 St,3621,St Nicholas Ave & Manhattan Ave,3508,40.7739,-73.9309,40.8097,-73.9531,member
+R001,classic_bike,2025-05-01 08:00:00,2025-05-01 08:15:00,W 17 St & 8 Ave,116,E 118 St & Park Ave,3492,40.7417,-74.0014,40.8005,-73.9419,member
+R006,electric_bike,,2025-05-01 13:10:00,W 17 St & 8 Ave,116,27 Ave & 9 St,3621,40.7417,-74.0014,40.7739,-73.9309,casual
+R007,scooter,2025-05-01 14:00:00,2025-05-01 14:20:00,Graham Ave & Withers St,3094,E 118 St & Park Ave,3492,40.7169,-73.9448,40.8005,-73.9419,member
+R008,classic_bike,2025-05-01 15:00:00,2025-05-01 15:20:00,St Nicholas Ave & Manhattan Ave,3508,Graham Ave & Withers St,3094,40.8097,-73.9531,40.7169,-73.9448,unknown

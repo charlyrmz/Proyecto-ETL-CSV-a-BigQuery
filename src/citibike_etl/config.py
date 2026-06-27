@@ -1,0 +1,76 @@
+"""
+Configuracion central del pipeline.
+
+Aqui se concentran rutas, nombres y parametros que pueden cambiar segun
+el entorno (tu maquina, otra maquina, GitHub Actions, etc). La idea es
+que ningun otro modulo tenga rutas absolutas escritas a mano.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+# Raiz del proyecto, calculada de forma relativa a este archivo.
+# Esto evita rutas absolutas como "/home/charly/proyecto/..." que solo
+# funcionan en una maquina especifica.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+RAW_DATA_DIR = PROJECT_ROOT / "data" / "raw"
+PROCESSED_DATA_DIR = PROJECT_ROOT / "data" / "processed"
+
+# Columnas esperadas en el CSV de Citi Bike (esquema vigente desde 2020).
+# Si Citi Bike cambia su esquema en el futuro, este es el unico lugar
+# que se necesita actualizar.
+EXPECTED_RAW_COLUMNS = [
+    "ride_id",
+    "rideable_type",
+    "started_at",
+    "ended_at",
+    "start_station_name",
+    "start_station_id",
+    "end_station_name",
+    "end_station_id",
+    "start_lat",
+    "start_lng",
+    "end_lat",
+    "end_lng",
+    "member_casual",
+]
+
+VALID_RIDEABLE_TYPES = {"classic_bike", "electric_bike", "docked_bike"}
+VALID_MEMBER_TYPES = {"member", "casual"}
+
+
+@dataclass(frozen=True)
+class BigQueryConfig:
+    """Parametros de conexion a BigQuery, leidos de variables de entorno."""
+
+    project_id: str
+    dataset_id: str
+    table_id: str
+
+    @property
+    def full_table_id(self) -> str:
+        return f"{self.project_id}.{self.dataset_id}.{self.table_id}"
+
+    @classmethod
+    def from_env(cls) -> "BigQueryConfig":
+        """
+        Construye la configuracion leyendo variables de entorno.
+
+        Lanza un error claro si falta alguna, en vez de fallar mas
+        adelante con un mensaje confuso de la API de Google.
+        """
+        project_id = os.environ.get("GCP_PROJECT_ID")
+        dataset_id = os.environ.get("BQ_DATASET_ID", "citibike")
+        table_id = os.environ.get("BQ_TABLE_ID", "trips")
+
+        if not project_id:
+            raise EnvironmentError(
+                "Falta la variable de entorno GCP_PROJECT_ID. "
+                "Revisa tu archivo .env o exporta la variable antes de correr el pipeline."
+            )
+
+        return cls(project_id=project_id, dataset_id=dataset_id, table_id=table_id)

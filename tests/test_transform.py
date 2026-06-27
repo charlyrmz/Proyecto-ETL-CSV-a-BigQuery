@@ -1,0 +1,87 @@
+"""Pruebas para citibike_etl.transform"""
+
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from citibike_etl.extract import extract_trips
+from citibike_etl.transform import (
+    add_trip_duration_minutes,
+    clean_trips,
+    drop_duplicate_rides,
+    drop_invalid_durations,
+    drop_missing_timestamps,
+    filter_valid_categories,
+    parse_datetimes,
+)
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures"
+SAMPLE_CSV = FIXTURES_DIR / "sample_trips.csv"
+
+
+@pytest.fixture
+def raw_df():
+    """DataFrame crudo, tal como sale de extract_trips, para cada test."""
+    return extract_trips(SAMPLE_CSV)
+
+
+def test_parse_datetimes_convierte_a_tipo_datetime(raw_df):
+    df = parse_datetimes(raw_df)
+    assert pd.api.types.is_datetime64_any_dtype(df["started_at"])
+    assert pd.api.types.is_datetime64_any_dtype(df["ended_at"])
+
+
+def test_drop_duplicate_rides_elimina_el_duplicado_de_R001(raw_df):
+    df = drop_duplicate_rides(raw_df)
+    apariciones_r001 = (df["ride_id"] == "R001").sum()
+    assert apariciones_r001 == 1
+
+
+def test_drop_missing_timestamps_elimina_R006(raw_df):
+    df = parse_datetimes(raw_df)
+    df = drop_missing_timestamps(df)
+    assert "R006" not in df["ride_id"].values
+
+
+def test_add_trip_duration_minutes_calcula_correctamente(raw_df):
+    df = parse_datetimes(raw_df)
+    df = add_trip_duration_minutes(df)
+    duracion_r001 = df.loc[df["ride_id"] == "R001", "trip_duration_minutes"].iloc[0]
+    assert duracion_r001 == pytest.approx(15.0)
+
+
+def test_drop_invalid_durations_elimina_duracion_cero_y_negativa(raw_df):
+    df = parse_datetimes(raw_df)
+    df = add_trip_duration_minutes(df)
+    df = drop_invalid_durations(df)
+    # R004 tiene duracion 0, R005 tiene duracion negativa.
+    assert "R004" not in df["ride_id"].values
+    assert "R005" not in df["ride_id"].values
+
+
+def test_filter_valid_categories_elimina_scooter_y_unknown(raw_df):
+    df = filter_valid_categories(raw_df)
+    assert "R007" not in df["ride_id"].values  # rideable_type invalido
+    assert "R008" not in df["ride_id"].values  # member_casual invalido
+
+
+def test_clean_trips_pipeline_completo_deja_solo_los_viajes_validos(raw_df):
+    """
+    De las 9 filas del fixture, R001 (una sola vez, sin su duplicado),
+    R002 y R003 son los viajes validos. R004 a R008 tienen exactamente
+    un problema cada uno (ver comentarios en tests/fixtures/sample_trips.csv).
+    """
+    df = clean_trips(raw_df)
+    assert sorted(df["ride_id"].tolist()) == ["R001", "R002", "R003"]
+
+
+def test_clean_trips_agrega_columna_de_duracion(raw_df):
+    df = clean_trips(raw_df)
+    assert "trip_duration_minutes" in df.columns
+    assert (df["trip_duration_minutes"] > 0).all()
+
+
+def test_clean_trips_no_deja_ride_id_duplicados(raw_df):
+    df = clean_trips(raw_df)
+    assert df["ride_id"].is_unique

@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+
+# Datos: nunca subimos los CSV reales del dataset, son demasiado
+# grandes y no aportan nada al repositorio (cualquiera los puede
+# descargar de la fuente original).
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+
+# Credenciales y variables de entorno: esto es lo mas importante de
+# este archivo. Nunca debe subirse una llave de servicio de GCP a un
+# repositorio publico.
+.env
+*.json
+!package.json
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Editor / sistema operativo
+.vscode/
+.DS_Store
