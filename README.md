@@ -158,10 +158,36 @@ GitHub Actions (ver `.github/workflows/ci.yml`).
 Este proyecto se actualizara en iteraciones futuras para incorporar:
 
 - Orquestacion con Apache Airflow (programacion, reintentos, monitoreo).
-- Carga incremental de varios meses con `WRITE_APPEND` en vez de
-  `WRITE_TRUNCATE`.
+- Carga idempotente de varios meses: tabla particionada por fecha,
+  reemplazando solo la particion del mes que se carga.
 - Modelado adicional de los datos cargados (por ejemplo, con dbt).
 
 ## Stack
 
 Python, pandas, google-cloud-bigquery, pytest, GitHub Actions.
+
+## Como se construyo
+
+Desarrolle este proyecto en colaboracion con
+[Claude](https://www.anthropic.com/claude) (Anthropic), usandolo como
+companero de *pair programming*. Yo defini el alcance, la fuente de
+datos y la hoja de ruta, revise y valide cada cambio, y tome las
+decisiones finales. Claude aporto propuestas de arquitectura, revision
+de codigo y explicaciones de los conceptos detras de cada etapa.
+
+El objetivo no fue solo tener un pipeline que funcione, sino entender
+el porque de cada decision. Varias de las mas importantes surgieron al
+correr el pipeline contra datos reales y cuestionar los resultados:
+
+- **Zona horaria:** BigQuery estaba guardando como UTC horas que en
+  realidad son locales de Nueva York, lo que desplazaba cada viaje
+  4 o 5 horas sin generar ningun error.
+- **Archivos partidos:** los meses con mas de un millon de viajes
+  llegan divididos en varios CSV, algo que la documentacion no deja
+  claro.
+- **Tipos de datos:** los IDs de estacion como `4404.10` tenian que
+  leerse como texto para que pandas no los convirtiera en numeros y
+  mezclara estaciones distintas.
+
+Cada una de estas decisiones esta documentada en este README, en el
+codigo y cubierta por pruebas.
