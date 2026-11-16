@@ -3,7 +3,8 @@ Etapa de transformacion (Transform) del pipeline ETL.
 
 Reglas de limpieza aplicadas, en orden:
 
-1. Conversion de tipos: started_at y ended_at de texto a datetime.
+1. Conversion de tipos: started_at y ended_at de texto a datetime,
+   interpretados como hora de Nueva York y convertidos a UTC.
 2. Eliminacion de filas con ride_id duplicado (puede pasar si se
    concatenan varios CSV o si Citi Bike publica un registro dos veces).
 3. Eliminacion de filas con started_at o ended_at nulos (un viaje sin
@@ -21,16 +22,43 @@ separado en los tests, y clean_trips() las encadena todas.
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
-from citibike_etl.config import VALID_MEMBER_TYPES, VALID_RIDEABLE_TYPES
+from citibike_etl.config import SOURCE_TIMEZONE, VALID_MEMBER_TYPES, VALID_RIDEABLE_TYPES
+
+
+def _local_to_utc(naive: pd.Series) -> pd.Series:
+    """
+    Interpreta horas locales de Nueva York (sin zona) y las pasa a UTC.
+
+    Dos casos especiales por el horario de verano:
+    - Cuando el reloj se atrasa (noviembre), la hora 01:00-01:59 ocurre
+      dos veces y el CSV no dice cual. Asumimos la primera (horario de
+      verano). El error maximo es de una hora, en unas pocas filas al ano.
+    - Cuando el reloj se adelanta (marzo), 02:00-02:59 no existe. Si
+      llega una hora asi, la movemos al primer instante valido (03:00).
+    """
+    return naive.dt.tz_localize(
+        SOURCE_TIMEZONE,
+        ambiguous=np.ones(len(naive), dtype=bool),
+        nonexistent="shift_forward",
+    ).dt.tz_convert("UTC")
 
 
 def parse_datetimes(df: pd.DataFrame) -> pd.DataFrame:
-    """Convierte started_at y ended_at de texto a datetime de pandas."""
+    """
+    Convierte started_at y ended_at de texto a datetime en UTC.
+
+    BigQuery guarda TIMESTAMP como un instante absoluto en UTC. Si le
+    mandamos una hora "ingenua" (sin zona), asume que ya es UTC, y un
+    viaje de las 08:00 en Nueva York quedaria registrado como si fuera
+    4 o 5 horas antes. Por eso localizamos primero y luego convertimos.
+    """
     df = df.copy()
-    df["started_at"] = pd.to_datetime(df["started_at"], errors="coerce")
-    df["ended_at"] = pd.to_datetime(df["ended_at"], errors="coerce")
+    for column in ("started_at", "ended_at"):
+        naive = pd.to_datetime(df[column], errors="coerce")
+        df[column] = _local_to_utc(naive)
     return df
 
 

@@ -20,7 +20,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RAW_DATA_DIR = PROJECT_ROOT / "data" / "raw"
 PROCESSED_DATA_DIR = PROJECT_ROOT / "data" / "processed"
 
-# Columnas esperadas en el CSV de Citi Bike (esquema vigente desde 2020).
+# Columnas esperadas en el CSV de Citi Bike (esquema vigente desde febrero de 2021).
 # Si Citi Bike cambia su esquema en el futuro, este es el unico lugar
 # que se necesita actualizar.
 EXPECTED_RAW_COLUMNS = [
@@ -39,7 +39,12 @@ EXPECTED_RAW_COLUMNS = [
     "member_casual",
 ]
 
-VALID_RIDEABLE_TYPES = {"classic_bike", "electric_bike", "docked_bike"}
+# Zona horaria en la que Citi Bike publica started_at / ended_at. El CSV
+# trae la hora local de Nueva York SIN indicar zona; transform.py la
+# interpreta con esta zona y la convierte a UTC antes de cargar.
+SOURCE_TIMEZONE = "America/New_York"
+
+VALID_RIDEABLE_TYPES ={"classic_bike", "electric_bike", "docked_bike"}
 VALID_MEMBER_TYPES = {"member", "casual"}
 
 
@@ -50,6 +55,14 @@ class BigQueryConfig:
     project_id: str
     dataset_id: str
     table_id: str
+    # Region donde vive el dataset. "US" es multi-region y es donde estan
+    # los datasets publicos de Citi Bike. No se puede cambiar despues de
+    # crear el dataset, por eso conviene fijarla explicitamente.
+    location: str = "US"
+
+    @property
+    def full_dataset_id(self) -> str:
+        return f"{self.project_id}.{self.dataset_id}"
 
     @property
     def full_table_id(self) -> str:
@@ -66,6 +79,7 @@ class BigQueryConfig:
         project_id = os.environ.get("GCP_PROJECT_ID")
         dataset_id = os.environ.get("BQ_DATASET_ID", "citibike")
         table_id = os.environ.get("BQ_TABLE_ID", "trips")
+        location = os.environ.get("BQ_LOCATION", "US")
 
         if not project_id:
             raise EnvironmentError(
@@ -73,4 +87,9 @@ class BigQueryConfig:
                 "Revisa tu archivo .env o exporta la variable antes de correr el pipeline."
             )
 
-        return cls(project_id=project_id, dataset_id=dataset_id, table_id=table_id)
+        return cls(
+            project_id=project_id,
+            dataset_id=dataset_id,
+            table_id=table_id,
+            location=location,
+        )

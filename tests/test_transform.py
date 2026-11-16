@@ -85,3 +85,57 @@ def test_clean_trips_agrega_columna_de_duracion(raw_df):
 def test_clean_trips_no_deja_ride_id_duplicados(raw_df):
     df = clean_trips(raw_df)
     assert df["ride_id"].is_unique
+
+
+# --- Zona horaria -----------------------------------------------------------
+# Citi Bike publica la hora local de Nueva York sin zona. En 2026 el horario
+# de verano empieza el 8 de marzo (02:00 -> 03:00) y termina el 1 de
+# noviembre (02:00 -> 01:00).
+
+
+def _trips(*pairs):
+    return pd.DataFrame(
+        {
+            "started_at": [start for start, _ in pairs],
+            "ended_at": [end for _, end in pairs],
+        }
+    )
+
+
+def test_parse_datetimes_devuelve_utc():
+    df = parse_datetimes(_trips(("2026-02-01 08:00:00", "2026-02-01 08:10:00")))
+    assert str(df["started_at"].dt.tz) == "UTC"
+
+
+def test_parse_datetimes_invierno_suma_5_horas():
+    df = parse_datetimes(_trips(("2026-02-01 08:00:00", "2026-02-01 08:10:00")))
+    assert df.loc[0, "started_at"] == pd.Timestamp("2026-02-01 13:00:00", tz="UTC")
+
+
+def test_parse_datetimes_verano_suma_4_horas():
+    df = parse_datetimes(_trips(("2026-07-01 08:00:00", "2026-07-01 08:10:00")))
+    assert df.loc[0, "started_at"] == pd.Timestamp("2026-07-01 12:00:00", tz="UTC")
+
+
+def test_duracion_correcta_cuando_se_adelanta_el_reloj():
+    # 01:50 -> 03:10 local parece 80 min, pero a las 02:00 el reloj salto
+    # a las 03:00: el viaje realmente duro 20 minutos.
+    df = parse_datetimes(_trips(("2026-03-08 01:50:00", "2026-03-08 03:10:00")))
+    df = add_trip_duration_minutes(df)
+    assert df.loc[0, "trip_duration_minutes"] == 20
+
+
+def test_hora_inexistente_se_mueve_a_las_3():
+    df = parse_datetimes(_trips(("2026-03-08 02:30:00", "2026-03-08 03:10:00")))
+    assert df.loc[0, "started_at"] == pd.Timestamp("2026-03-08 07:00:00", tz="UTC")
+
+
+def test_hora_ambigua_se_asume_horario_de_verano():
+    # 01:30 del 1 de noviembre ocurre dos veces; tomamos la primera (EDT, -4).
+    df = parse_datetimes(_trips(("2026-11-01 01:30:00", "2026-11-01 01:45:00")))
+    assert df.loc[0, "started_at"] == pd.Timestamp("2026-11-01 05:30:00", tz="UTC")
+
+
+def test_timestamp_invalido_queda_nulo_sin_romper():
+    df = parse_datetimes(_trips(("no-es-fecha", "2026-02-01 08:10:00")))
+    assert pd.isna(df.loc[0, "started_at"])

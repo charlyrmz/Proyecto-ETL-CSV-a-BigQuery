@@ -42,6 +42,20 @@ TABLE_SCHEMA = [
 ]
 
 
+def ensure_dataset(client: bigquery.Client, config: BigQueryConfig) -> None:
+    """
+    Crea el dataset destino si todavia no existe.
+
+    load_table_from_dataframe crea la tabla automaticamente, pero NO el
+    dataset que la contiene: sin este paso la primera carga falla con
+    "404 Not found: Dataset". exists_ok=True hace la operacion
+    idempotente, asi que es seguro llamarla en cada corrida.
+    """
+    dataset = bigquery.Dataset(config.full_dataset_id)
+    dataset.location = config.location
+    client.create_dataset(dataset, exists_ok=True)
+
+
 def load_to_bigquery(
     df: pd.DataFrame,
     config: BigQueryConfig,
@@ -62,7 +76,9 @@ def load_to_bigquery(
         "WRITE_APPEND" agrega filas nuevas sin borrar las existentes,
         que sera el modo correcto cuando carguemos varios meses.
     """
-    client = bigquery.Client(project=config.project_id)
+    client = bigquery.Client(project=config.project_id, location=config.location)
+
+    ensure_dataset(client, config)
 
     job_config = bigquery.LoadJobConfig(
         schema=TABLE_SCHEMA,

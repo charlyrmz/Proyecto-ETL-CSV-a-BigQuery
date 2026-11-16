@@ -2,7 +2,7 @@
 Punto de entrada del pipeline ETL completo.
 
 Uso:
-    python -m citibike_etl.pipeline data/raw/202505-citibike-tripdata.csv
+    python -m citibike_etl.pipeline data/raw/202602-citibike-tripdata_1.csv data/raw/202602-citibike-tripdata_2.csv
 
 Esto es deliberadamente un script simple, sin orquestador. La idea es
 que primero quede solido y probado; Airflow se incorporara en una
@@ -16,8 +16,10 @@ import argparse
 import logging
 import sys
 
+from dotenv import load_dotenv
+
 from citibike_etl.config import BigQueryConfig
-from citibike_etl.extract import extract_trips
+from citibike_etl.extract import extract_many
 from citibike_etl.load import load_to_bigquery
 from citibike_etl.transform import clean_trips
 
@@ -25,9 +27,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger(__name__)
 
 
-def run_pipeline(csv_path: str) -> None:
-    logger.info("Iniciando extraccion desde %s", csv_path)
-    raw_df = extract_trips(csv_path)
+def run_pipeline(csv_paths: list[str]) -> None:
+    logger.info("Iniciando extraccion desde %s", ", ".join(csv_paths))
+    raw_df = extract_many(csv_paths)
     logger.info("Filas extraidas: %s", len(raw_df))
 
     logger.info("Iniciando transformacion")
@@ -41,11 +43,21 @@ def run_pipeline(csv_path: str) -> None:
 
 
 def main() -> None:
+    # Lee el archivo .env (si existe) y lo vuelca a variables de entorno.
+    # Se hace aqui, en el punto de entrada, y no al importar config.py:
+    # asi los tests nunca leen tu .env real por accidente. Las variables
+    # que ya existan en el entorno (por ejemplo en CI) tienen prioridad.
+    load_dotenv()
+
     parser = argparse.ArgumentParser(description="Pipeline ETL de Citi Bike: CSV a BigQuery")
-    parser.add_argument("csv_path", help="Ruta al CSV crudo de Citi Bike")
+    parser.add_argument(
+        "csv_paths",
+        nargs="+",
+        help="Ruta(s) a los CSV crudos de Citi Bike de un mismo mes (un mes puede venir partido en varios archivos)",
+    )
     args = parser.parse_args()
 
-    run_pipeline(args.csv_path)
+    run_pipeline(args.csv_paths)
 
 
 if __name__ == "__main__":

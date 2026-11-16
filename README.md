@@ -33,8 +33,11 @@ src/citibike_etl/
 Datos historicos de viajes de Citi Bike, publicados de forma abierta
 en: https://s3.amazonaws.com/tripdata/index.html
 
-Cada archivo corresponde a un mes. El esquema de columnas vigente desde
-2020 es:
+Cada ZIP corresponde a un mes. Los meses con mas de un millon de viajes
+vienen partidos en varios CSV dentro del mismo ZIP (por ejemplo
+`202602-citibike-tripdata_1.csv` y `_2.csv`); el pipeline acepta todos
+los archivos de un mes en una sola corrida. El esquema de columnas
+vigente desde febrero de 2021 es:
 
 | Columna | Tipo | Descripcion |
 |---|---|---|
@@ -49,9 +52,10 @@ Cada archivo corresponde a un mes. El esquema de columnas vigente desde
 | `member_casual` | string | tipo de usuario (member o casual) |
 
 Nota: Citi Bike ha usado esquemas distintos en distintas epocas (el
-esquema 2013-2019 usaba columnas como `tripduration`, `usertype`,
-`birth year`, `gender`). Este proyecto esta construido para el esquema
-vigente desde 2020. Si descargas un archivo de antes de esa fecha, el
+esquema de septiembre de 2013 a enero de 2021 usaba columnas como
+`tripduration`, `usertype`, `birth year`, `gender`). Este proyecto esta
+construido para el esquema vigente desde febrero de 2021. Si descargas
+un archivo de antes de esa fecha, el
 pipeline fallara con un `SchemaMismatchError` explicito en vez de
 procesar datos incorrectos en silencio.
 
@@ -59,13 +63,36 @@ procesar datos incorrectos en silencio.
 
 En `transform.py`, en este orden:
 
-1. Conversion de `started_at` y `ended_at` a tipo datetime.
+1. Conversion de `started_at` y `ended_at` a tipo datetime, interpretados
+   como hora de Nueva York y convertidos a UTC (ver "Zona horaria").
 2. Eliminacion de filas con `ride_id` duplicado.
 3. Eliminacion de filas con timestamps faltantes.
 4. Eliminacion de viajes con duracion menor o igual a cero (error de
    registro, no un viaje real).
 5. Calculo de la columna `trip_duration_minutes`.
 6. Filtrado de valores no reconocidos en `rideable_type` y `member_casual`.
+
+### Zona horaria
+
+Citi Bike publica `started_at` y `ended_at` en hora local de Nueva York,
+sin indicar la zona. BigQuery guarda `TIMESTAMP` como un instante en UTC,
+y si recibe una hora sin zona asume que ya es UTC: un viaje de las 08:00
+en Nueva York quedaria registrado 4 o 5 horas antes.
+
+Por eso `transform.py` localiza las horas a `America/New_York` y las
+convierte a UTC antes de cargarlas. Esto ademas corrige la duracion de
+los viajes que cruzan el cambio de horario de verano. Dos casos borde:
+
+- **Hora repetida** (noviembre, 01:00-01:59 ocurre dos veces): se asume
+  horario de verano. El error maximo es de una hora en unas pocas filas.
+- **Hora inexistente** (marzo, 02:00-02:59 no existe): se mueve a las 03:00.
+
+Para consultar en hora local:
+
+```sql
+SELECT DATETIME(started_at, "America/New_York") AS started_at_ny
+FROM citibike.trips
+```
 
 ## Como correrlo
 
@@ -101,12 +128,14 @@ cp .env.example .env
 
 Desde https://s3.amazonaws.com/tripdata/index.html, descarga el zip de
 un mes (evita los archivos que empiezan con `JC`, esos son de Jersey
-City). Descomprime el CSV dentro de `data/raw/`.
+City). Descomprime el o los CSV dentro de `data/raw/`.
 
 ### 4. Correr el pipeline
 
+Pasa todos los CSV del mes en la misma corrida:
+
 ```bash
-python -m citibike_etl.pipeline data/raw/202505-citibike-tripdata.csv
+python -m citibike_etl.pipeline data/raw/202602-citibike-tripdata_1.csv data/raw/202602-citibike-tripdata_2.csv
 ```
 
 ### 5. Correr las pruebas
