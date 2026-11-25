@@ -7,10 +7,9 @@ ese envoltorio esta pensado mas para analisis exploratorio que para
 cargas de pipelines, y el cliente oficial nos da control explicito
 sobre el schema y el write_disposition.
 
-Nota para quien revise este codigo: ninguna funcion de este modulo se
-ejecuta en los tests automaticos (no queremos que un pipeline de CI
-intente conectarse a una cuenta real de Google Cloud). Los tests cubren
-extract.py y transform.py, que es donde vive la logica de negocio.
+Nota para quien revise este codigo: los tests de este modulo usan un
+cliente de BigQuery simulado (ver tests/test_load.py), para que CI nunca
+intente conectarse a una cuenta real de Google Cloud.
 """
 
 from __future__ import annotations
@@ -19,6 +18,24 @@ import pandas as pd
 from google.cloud import bigquery
 
 from citibike_etl.config import BigQueryConfig
+
+# Columna de particion: el mes del archivo de origen, como entero AAAAMM.
+PARTITION_FIELD = "source_month"
+
+# Particion por rango de enteros. El rango va de enero de 2021 (inclusive)
+# a enero de 2031 (exclusive), dentro del limite de 10,000 particiones.
+#
+# No particionamos por la fecha de started_at por dos razones:
+# 1. El sandbox de BigQuery borra las particiones de tiempo con mas de 60
+#    dias, contados desde la FECHA DE LA PARTICION: los viajes de hace
+#    meses desaparecen al cargarlos, sin ningun error.
+# 2. El archivo de un mes trae viajes que empezaron el mes anterior (los
+#    que terminaron ya en el mes del archivo). Si la particion es el
+#    archivo, lo que se carga y lo que se reemplaza es exactamente lo mismo.
+RANGE_PARTITIONING = bigquery.RangePartitioning(
+    field=PARTITION_FIELD,
+    range_=bigquery.PartitionRange(start=202101, end=203101, interval=1),
+)
 
 # Definimos el esquema de forma explicita en vez de dejar que BigQuery
 # lo infiera. Esto evita sorpresas si una columna llega vacia en todas
@@ -39,6 +56,7 @@ TABLE_SCHEMA = [
     bigquery.SchemaField("end_lng", "FLOAT64"),
     bigquery.SchemaField("member_casual", "STRING"),
     bigquery.SchemaField("trip_duration_minutes", "FLOAT64"),
+    bigquery.SchemaField(PARTITION_FIELD, "INT64"),
 ]
 
 
@@ -56,13 +74,40 @@ def ensure_dataset(client: bigquery.Client, config: BigQueryConfig) -> None:
     client.create_dataset(dataset, exists_ok=True)
 
 
+def ensure_table(client: bigquery.Client, config: BigQueryConfig) -> None:
+    """
+    Crea la tabla particionada si todavia no existe.
+
+    Si ya existe con otra particion (por ejemplo, una tabla creada por una
+    version anterior de este pipeline), falla con un mensaje claro:
+    BigQuery no permite cambiar la particion de una tabla existente.
+    """
+    table = bigquery.Table(config.full_table_id, schema=TABLE_SCHEMA)
+    table.range_partitioning = RANGE_PARTITIONING
+    # Dentro de cada mes, ordena por fecha: una consulta que filtre por
+    # started_at lee menos bytes.
+    table.clustering_fields = ["started_at"]
+    table = client.create_table(table, exists_ok=True)
+
+    partitioning = table.range_partitioning
+    if partitioning is None or partitioning.field != PARTITION_FIELD:
+        raise RuntimeError(
+            f"La tabla {config.full_table_id} ya existe, pero no esta particionada "
+            f"por {PARTITION_FIELD}. Borrala y vuelve a cargar los meses, o usa otro "
+            "nombre en BQ_TABLE_ID."
+        )
+
+
 def load_to_bigquery(
     df: pd.DataFrame,
     config: BigQueryConfig,
-    write_disposition: str = "WRITE_TRUNCATE",
+    source_month: int,
 ) -> None:
     """
-    Carga un DataFrame limpio a BigQuery.
+    Carga un mes a BigQuery reemplazando solo la particion de ese mes.
+
+    Es idempotente: cargar el mismo mes dos veces deja la tabla igual que
+    cargarlo una vez, y no toca los demas meses.
 
     Parameters
     ----------
@@ -70,24 +115,28 @@ def load_to_bigquery(
         DataFrame ya limpio (salida de transform.clean_trips).
     config:
         Configuracion de proyecto, dataset y tabla destino.
-    write_disposition:
-        "WRITE_TRUNCATE" reemplaza la tabla por completo (util mientras
-        aprendes y corres el pipeline varias veces con el mismo mes).
-        "WRITE_APPEND" agrega filas nuevas sin borrar las existentes,
-        que sera el modo correcto cuando carguemos varios meses.
+    source_month:
+        Mes del archivo de origen como entero AAAAMM (ej. 202602).
     """
+    if df.empty:
+        # WRITE_TRUNCATE con cero filas vaciaria el mes ya cargado.
+        raise ValueError(f"No hay filas para cargar en el mes {source_month}.")
+
     client = bigquery.Client(project=config.project_id, location=config.location)
 
     ensure_dataset(client, config)
+    ensure_table(client, config)
 
     job_config = bigquery.LoadJobConfig(
         schema=TABLE_SCHEMA,
-        write_disposition=write_disposition,
+        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
     )
 
+    # El decorador "$AAAAMM" limita el WRITE_TRUNCATE a esa particion. Sin
+    # el, se reemplazaria la tabla completa.
     job = client.load_table_from_dataframe(
-        df,
-        config.full_table_id,
+        df.assign(**{PARTITION_FIELD: source_month}),
+        f"{config.full_table_id}${source_month}",
         job_config=job_config,
     )
     job.result()  # Espera a que el job termine; lanza excepcion si fallo.

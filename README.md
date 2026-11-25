@@ -8,6 +8,12 @@ Este proyecto es parte de mi portafolio de aprendizaje en ingenieria de
 datos. El objetivo no es solo que el codigo funcione, sino documentar
 las decisiones de diseno detras de cada parte del pipeline.
 
+<p align="center">
+  <img src="docs/img/infografia_linkedin.png" alt="Viajes de Citi Bike por hora del dia en febrero 2026: pico de 116,188 viajes a las 17:00 y de 82,916 a las 08:00; 1.2 millones de viajes procesados" width="600">
+</p>
+
+<p align="center"><em>Resultado de la primera carga real: febrero 2026, consultado en BigQuery.</em></p>
+
 ## Arquitectura
 
 ```
@@ -52,7 +58,7 @@ vigente desde febrero de 2021 es:
 | `member_casual` | string | tipo de usuario (member o casual) |
 
 Nota: Citi Bike ha usado esquemas distintos en distintas epocas (el
-esquema de septiembre de 2013 a enero de 2021 usaba columnas como
+esquema anterior, hasta enero de 2021, usaba columnas como
 `tripduration`, `usertype`, `birth year`, `gender`). Este proyecto esta
 construido para el esquema vigente desde febrero de 2021. Si descargas
 un archivo de antes de esa fecha, el
@@ -94,6 +100,36 @@ SELECT DATETIME(started_at, "America/New_York") AS started_at_ny
 FROM citibike.trips
 ```
 
+## Carga idempotente por mes
+
+La tabla esta particionada por `source_month`, el mes del archivo de
+origen como entero `AAAAMM`. Cada corrida reemplaza solo la particion de
+su mes (`trips$202602` con `WRITE_TRUNCATE`), asi que:
+
+- correr el mismo mes dos veces deja la tabla igual que correrlo una vez;
+- cargar un mes nuevo no toca los anteriores.
+
+**Por que no se particiona por la fecha de `started_at`:**
+
+1. **El sandbox borraria los datos.** Sus particiones de tiempo expiran a
+   los 60 dias contados desde la fecha de la particion, no desde la
+   carga. Comprobado con una tabla de prueba: una fila de hace meses se
+   carga sin error y desaparece. Las particiones por entero no expiran
+   asi (la tabla completa si, a los 60 dias de creada).
+2. **Un archivo no es igual a un mes calendario.** El de febrero de 2026
+   trae 171 viajes que empezaron en enero y terminaron en febrero.
+   Particionando por archivo, lo que se carga y lo que se reemplaza es
+   exactamente lo mismo.
+
+Para analizar por fecha se filtra `started_at` (la tabla esta agrupada
+por esa columna); filtrar tambien por `source_month` reduce los bytes
+leidos.
+
+Como la carga reemplaza el mes completo, el pipeline se detiene antes de
+leer datos si los archivos son de meses distintos, estan repetidos, son
+de Jersey City (`JC-`), o si en la carpeta hay otro CSV del mismo mes que
+no se incluyo. Tambien se niega a cargar un mes con cero filas.
+
 ## Como correrlo
 
 ### 1. Instalacion
@@ -132,7 +168,8 @@ City). Descomprime el o los CSV dentro de `data/raw/`.
 
 ### 4. Correr el pipeline
 
-Pasa todos los CSV del mes en la misma corrida:
+Pasa todos los CSV del mes en la misma corrida, con su nombre original
+(de ahi se obtiene el mes):
 
 ```bash
 python -m citibike_etl.pipeline data/raw/202602-citibike-tripdata_1.csv data/raw/202602-citibike-tripdata_2.csv
@@ -158,8 +195,6 @@ GitHub Actions (ver `.github/workflows/ci.yml`).
 Este proyecto se actualizara en iteraciones futuras para incorporar:
 
 - Orquestacion con Apache Airflow (programacion, reintentos, monitoreo).
-- Carga idempotente de varios meses: tabla particionada por fecha,
-  reemplazando solo la particion del mes que se carga.
 - Modelado adicional de los datos cargados (por ejemplo, con dbt).
 
 ## Stack
@@ -185,9 +220,12 @@ correr el pipeline contra datos reales y cuestionar los resultados:
 - **Archivos partidos:** los meses con mas de un millon de viajes
   llegan divididos en varios CSV, algo que la documentacion no deja
   claro.
-- **Tipos de datos:** los IDs de estacion como `4404.10` tenian que
-  leerse como texto para que pandas no los convirtiera en numeros y
-  mezclara estaciones distintas.
+- **Tipos de datos:** los IDs de estacion como `4404.10` se leen como
+  texto para conservarlos tal como se publican. Al revisarlos aparecio
+  algo mas: en febrero de 2026 hay 32 estaciones escritas de dos formas
+  (`3776.1` y `3776.10` son la misma), pendiente de normalizar.
+- **Particiones que desaparecen:** en el sandbox de BigQuery, particionar
+  por fecha borra los datos historicos al cargarlos, sin ningun error.
 
 Cada una de estas decisiones esta documentada en este README, en el
 codigo y cubierta por pruebas.

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from citibike_etl.extract import SchemaMismatchError, extract_many, extract_trips
+from citibike_etl.extract import SchemaMismatchError, extract_many, extract_trips, parse_source_month
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 SAMPLE_CSV = FIXTURES_DIR / "sample_trips.csv"
@@ -71,3 +71,59 @@ def test_extract_many_une_varios_archivos():
 def test_extract_many_falla_sin_archivos():
     with pytest.raises(ValueError):
         extract_many([])
+
+
+# --- Mes de origen ----------------------------------------------------------
+
+
+def _touch(folder, *names):
+    paths = [folder / name for name in names]
+    for path in paths:
+        path.touch()
+    return paths
+
+
+def test_parse_source_month_de_un_archivo(tmp_path):
+    assert parse_source_month(_touch(tmp_path, "202602-citibike-tripdata.csv")) == 202602
+
+
+def test_parse_source_month_de_un_mes_partido(tmp_path):
+    paths = _touch(tmp_path, "202602-citibike-tripdata_1.csv", "202602-citibike-tripdata_2.csv")
+    assert parse_source_month(paths) == 202602
+
+
+def test_parse_source_month_ignora_otros_meses_de_la_carpeta(tmp_path):
+    feb, _ = _touch(tmp_path, "202602-citibike-tripdata.csv", "202603-citibike-tripdata.csv")
+    assert parse_source_month([feb]) == 202602
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["JC-202609-citibike-tripdata.csv", "202613-citibike-tripdata.csv", "viajes.csv"],
+)
+def test_parse_source_month_rechaza_nombres_no_validos(tmp_path, name):
+    with pytest.raises(ValueError, match="no reconocido"):
+        parse_source_month(_touch(tmp_path, name))
+
+
+def test_parse_source_month_rechaza_meses_distintos(tmp_path):
+    paths = _touch(tmp_path, "202602-citibike-tripdata.csv", "202603-citibike-tripdata.csv")
+    with pytest.raises(ValueError, match="meses distintos"):
+        parse_source_month(paths)
+
+
+def test_parse_source_month_rechaza_archivos_repetidos(tmp_path):
+    path = _touch(tmp_path, "202602-citibike-tripdata.csv")[0]
+    with pytest.raises(ValueError, match="repetidos"):
+        parse_source_month([path, path])
+
+
+def test_parse_source_month_rechaza_un_mes_incompleto(tmp_path):
+    first, _ = _touch(tmp_path, "202602-citibike-tripdata_1.csv", "202602-citibike-tripdata_2.csv")
+    with pytest.raises(ValueError, match="tripdata_2.csv"):
+        parse_source_month([first])
+
+
+def test_parse_source_month_rechaza_lista_vacia():
+    with pytest.raises(ValueError):
+        parse_source_month([])

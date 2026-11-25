@@ -19,7 +19,7 @@ import sys
 from dotenv import load_dotenv
 
 from citibike_etl.config import BigQueryConfig
-from citibike_etl.extract import extract_many
+from citibike_etl.extract import extract_many, parse_source_month
 from citibike_etl.load import load_to_bigquery
 from citibike_etl.transform import clean_trips
 
@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
 
 
 def run_pipeline(csv_paths: list[str]) -> None:
+    # Se valida antes de leer nada: si falta un archivo del mes, fallamos en
+    # segundos y no despues de procesar un millon de filas.
+    source_month = parse_source_month(csv_paths)
+
     logger.info("Iniciando extraccion desde %s", ", ".join(csv_paths))
     raw_df = extract_many(csv_paths)
     logger.info("Filas extraidas: %s", len(raw_df))
@@ -38,8 +42,8 @@ def run_pipeline(csv_paths: list[str]) -> None:
 
     logger.info("Iniciando carga a BigQuery")
     config = BigQueryConfig.from_env()
-    load_to_bigquery(clean_df, config)
-    logger.info("Carga completada en %s", config.full_table_id)
+    load_to_bigquery(clean_df, config, source_month)
+    logger.info("Carga completada en %s (particion %s)", config.full_table_id, source_month)
 
 
 def main() -> None:

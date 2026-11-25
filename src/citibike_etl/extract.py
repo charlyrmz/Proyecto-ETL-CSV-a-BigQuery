@@ -7,6 +7,7 @@ DataFrame, validando que el esquema sea el esperado antes de continuar.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -33,6 +34,51 @@ class SchemaMismatchError(Exception):
     en vez de que transform.py reciba columnas inesperadas y produzca
     resultados silenciosamente incorrectos.
     """
+
+
+MONTHLY_FILE_PATTERN = re.compile(r"(\d{4})(0[1-9]|1[0-2])-citibike-tripdata(_\d+)?\.csv")
+
+
+def parse_source_month(csv_paths: list[str | Path]) -> int:
+    """
+    Obtiene el mes (entero AAAAMM) a partir de los nombres de archivo.
+
+    Como la carga reemplaza el mes completo, aqui se rechaza todo lo que
+    dejaria ese mes mal o incompleto: archivos repetidos, de meses
+    distintos, de Jersey City (prefijo JC-, que pisarian los de Nueva
+    York) o un mes partido al que le falta alguno de sus CSV.
+    """
+    if not csv_paths:
+        raise ValueError("Se necesita al menos un archivo CSV.")
+
+    paths = [Path(path) for path in csv_paths]
+    resolved = {path.resolve() for path in paths}
+    if len(resolved) != len(paths):
+        raise ValueError("Hay archivos CSV repetidos.")
+
+    months = set()
+    for path in paths:
+        match = MONTHLY_FILE_PATTERN.fullmatch(path.name)
+        if match is None:
+            raise ValueError(
+                f"Nombre de archivo no reconocido: {path.name}. Se espera "
+                "AAAAMM-citibike-tripdata.csv o AAAAMM-citibike-tripdata_N.csv."
+            )
+        months.add(match[1] + match[2])
+    if len(months) > 1:
+        raise ValueError(f"Los archivos son de meses distintos: {sorted(months)}.")
+    month = months.pop()
+
+    missing = [
+        sibling.name
+        for folder in {path.resolve().parent for path in paths}
+        for sibling in folder.glob(f"{month}-citibike-tripdata*.csv")
+        if MONTHLY_FILE_PATTERN.fullmatch(sibling.name) and sibling.resolve() not in resolved
+    ]
+    if missing:
+        raise ValueError(f"Faltan archivos del mes {month}: {sorted(missing)}.")
+
+    return int(month)
 
 
 def extract_trips(csv_path: str | Path) -> pd.DataFrame:
@@ -63,9 +109,9 @@ def extract_trips(csv_path: str | Path) -> pd.DataFrame:
         raise FileNotFoundError(f"No se encontro el archivo: {csv_path}")
 
     # Las columnas de texto se leen explicitamente como str. Si dejamos
-    # que pandas adivine, un ID de estacion como "4404.10" puede leerse
-    # como el numero 4404.1 y perder el cero: dos estaciones distintas
-    # ("4404.1" y "4404.10") quedarian mezcladas sin ningun error.
+    # que pandas adivine y un archivo (o un bloque de el) solo trae IDs
+    # que parecen numeros, "4404.10" se lee como 4404.1: el ID ya no es
+    # el que publico Citi Bike y el tipo cambia de un archivo a otro.
     df = pd.read_csv(csv_path, dtype=RAW_STRING_DTYPES)
 
     missing_columns = set(EXPECTED_RAW_COLUMNS) - set(df.columns)
