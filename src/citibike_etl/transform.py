@@ -15,6 +15,8 @@ Reglas de limpieza aplicadas, en orden:
 5. Calculo de una columna nueva: trip_duration_minutes.
 6. Filtrado de valores fuera de rango en rideable_type y member_casual,
    por si llegara a aparecer un valor que no reconocemos.
+7. Normalizacion de IDs y nombres de estacion, para que una misma
+   estacion no aparezca escrita de dos formas.
 
 Cada paso se expone como funcion independiente para poder probarlo por
 separado en los tests, y clean_trips() las encadena todas.
@@ -62,6 +64,31 @@ def parse_datetimes(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+STATION_ID_COLUMNS = ("start_station_id", "end_station_id")
+STATION_NAME_COLUMNS = ("start_station_name", "end_station_name")
+
+
+def normalize_station_fields(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Unifica las distintas formas en que Citi Bike escribe la misma estacion.
+
+    En febrero de 2026 casi todos los IDs tienen la forma NNNN.NN, pero hay
+    variantes de la misma estacion (mismo nombre y ubicacion):
+    - "3776.1" junto a "3776.10": se perdio el cero final.
+    - "5308.04_" junto a "5308.04": guion bajo al final, y el nombre con un
+      espacio de mas ("Metropolitan Ave & Bedford Ave ").
+    Sin normalizar, cualquier conteo por estacion parte esas estaciones en
+    dos. IDs con otro formato (por ejemplo "HB101", de Hoboken) se dejan igual.
+    """
+    df = df.copy()
+    for column in STATION_ID_COLUMNS:
+        ids = df[column].str.strip().str.rstrip("_")
+        df[column] = ids.str.replace(r"^(\d+\.\d)$", r"\g<1>0", regex=True)
+    for column in STATION_NAME_COLUMNS:
+        df[column] = df[column].str.strip()
+    return df
+
+
 def drop_duplicate_rides(df: pd.DataFrame) -> pd.DataFrame:
     """Elimina filas con ride_id repetido, conservando la primera aparicion."""
     return df.drop_duplicates(subset="ride_id", keep="first")
@@ -105,4 +132,5 @@ def clean_trips(df: pd.DataFrame) -> pd.DataFrame:
     df = add_trip_duration_minutes(df)
     df = drop_invalid_durations(df)
     df = filter_valid_categories(df)
+    df = normalize_station_fields(df)
     return df.reset_index(drop=True)

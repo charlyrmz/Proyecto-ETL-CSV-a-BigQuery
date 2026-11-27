@@ -77,6 +77,23 @@ En `transform.py`, en este orden:
    registro, no un viaje real).
 5. Calculo de la columna `trip_duration_minutes`.
 6. Filtrado de valores no reconocidos en `rideable_type` y `member_casual`.
+7. Normalizacion de estaciones: una misma estacion puede venir escrita de
+   varias formas, y se unifica para que los conteos por estacion no se
+   partan en dos (ver abajo).
+
+### IDs de estacion
+
+Casi todos los IDs tienen la forma `NNNN.NN`, pero en febrero de 2026
+aparecieron 36 estaciones con dos variantes (mismo nombre y ubicacion):
+
+| Variante | Ejemplo | Se normaliza a |
+|---|---|---|
+| Sin el cero final | `3776.1` | `3776.10` |
+| Guion bajo al final, y nombre con un espacio de mas | `5308.04_` | `5308.04` |
+
+Despues de normalizar, cada ID corresponde a exactamente un nombre
+(2,241 IDs y 2,241 nombres en febrero). Los IDs con otro formato, como
+`HB101` (Hoboken), se dejan igual.
 
 ### Zona horaria
 
@@ -222,8 +239,8 @@ correr el pipeline contra datos reales y cuestionar los resultados:
   claro.
 - **Tipos de datos:** los IDs de estacion como `4404.10` se leen como
   texto para conservarlos tal como se publican. Al revisarlos aparecio
-  algo mas: en febrero de 2026 hay 32 estaciones escritas de dos formas
-  (`3776.1` y `3776.10` son la misma), pendiente de normalizar.
+  algo mas: 36 estaciones venian escritas de dos formas (`3776.1` y
+  `3776.10` son la misma) y se normalizan antes de cargar.
 - **Particiones que desaparecen:** en el sandbox de BigQuery, particionar
   por fecha borra los datos historicos al cargarlos, sin ningun error.
 

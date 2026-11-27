@@ -13,6 +13,7 @@ from citibike_etl.transform import (
     drop_invalid_durations,
     drop_missing_timestamps,
     filter_valid_categories,
+    normalize_station_fields,
     parse_datetimes,
 )
 
@@ -139,3 +140,45 @@ def test_hora_ambigua_se_asume_horario_de_verano():
 def test_timestamp_invalido_queda_nulo_sin_romper():
     df = parse_datetimes(_trips(("no-es-fecha", "2026-02-01 08:10:00")))
     assert pd.isna(df.loc[0, "started_at"])
+
+
+# --- Normalizacion de estaciones --------------------------------------------
+
+
+def _stations(start_ids, start_names=None):
+    n = len(start_ids)
+    names = start_names or ["Est"] * n
+    return pd.DataFrame(
+        {
+            "start_station_id": start_ids,
+            "end_station_id": start_ids,
+            "start_station_name": names,
+            "end_station_name": names,
+        }
+    )
+
+
+def test_normaliza_id_sin_cero_final():
+    df = normalize_station_fields(_stations(["3776.1", "3776.10"]))
+    assert df["start_station_id"].tolist() == ["3776.10", "3776.10"]
+    assert df["end_station_id"].tolist() == ["3776.10", "3776.10"]
+
+
+def test_normaliza_id_con_guion_bajo_y_nombre_con_espacio():
+    df = normalize_station_fields(
+        _stations(["5308.04_", "5308.04"], ["Metropolitan Ave & Bedford Ave ", "Metropolitan Ave & Bedford Ave"])
+    )
+    assert df["start_station_id"].nunique() == 1
+    assert df["start_station_name"].nunique() == 1
+
+
+@pytest.mark.parametrize("station_id", ["4404.10", "6140.05", "HB101", "SYS016", "JC102"])
+def test_no_cambia_ids_que_ya_estan_bien(station_id):
+    df = normalize_station_fields(_stations([station_id]))
+    assert df.loc[0, "start_station_id"] == station_id
+
+
+def test_conserva_ids_nulos():
+    df = normalize_station_fields(_stations([None, "3776.1"]))
+    assert pd.isna(df.loc[0, "start_station_id"])
+    assert df.loc[1, "start_station_id"] == "3776.10"
