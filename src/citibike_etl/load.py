@@ -57,6 +57,8 @@ TABLE_SCHEMA = [
     bigquery.SchemaField("member_casual", "STRING"),
     bigquery.SchemaField("trip_duration_minutes", "FLOAT64"),
     bigquery.SchemaField(PARTITION_FIELD, "INT64"),
+    bigquery.SchemaField("exceeds_24h", "BOOL"),
+    bigquery.SchemaField("missing_end_location", "BOOL"),
 ]
 
 
@@ -130,6 +132,10 @@ def load_to_bigquery(
     job_config = bigquery.LoadJobConfig(
         schema=TABLE_SCHEMA,
         write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        # Si TABLE_SCHEMA gana columnas nuevas, se agregan a la tabla
+        # existente en vez de fallar. Los meses ya cargados las tendran en
+        # NULL hasta que se recarguen.
+        schema_update_options=[bigquery.SchemaUpdateOption.ALLOW_FIELD_ADDITION],
     )
 
     # El decorador "$AAAAMM" limita el WRITE_TRUNCATE a esa particion. Sin

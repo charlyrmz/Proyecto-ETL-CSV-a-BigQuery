@@ -32,6 +32,7 @@ def test_carga_solo_reemplaza_la_particion_del_mes(client, df):
     args, kwargs = client.load_table_from_dataframe.call_args
     assert args[1] == "proyecto.citibike.trips$202602"
     assert kwargs["job_config"].write_disposition == "WRITE_TRUNCATE"
+    assert kwargs["job_config"].schema_update_options == ["ALLOW_FIELD_ADDITION"]
 
 
 def test_carga_agrega_source_month_sin_modificar_el_original(client, df):

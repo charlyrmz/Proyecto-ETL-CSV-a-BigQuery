@@ -80,6 +80,8 @@ En `transform.py`, en este orden:
 7. Normalizacion de estaciones: una misma estacion puede venir escrita de
    varias formas, y se unifica para que los conteos por estacion no se
    partan en dos (ver abajo).
+8. Columnas de calidad `exceeds_24h` y `missing_end_location`: marcan
+   viajes dudosos sin borrarlos (ver "Calidad de datos").
 
 ### IDs de estacion
 
@@ -115,6 +117,32 @@ Para consultar en hora local:
 ```sql
 SELECT DATETIME(started_at, "America/New_York") AS started_at_ny
 FROM citibike.trips
+```
+
+### Calidad de datos: marcar en vez de borrar
+
+El pipeline descarta lo que es un error seguro (duracion negativa, tipo
+de bici desconocido). Lo dudoso se conserva y se marca:
+
+| Columna | Significa | Febrero 2026 |
+|---|---|---|
+| `exceeds_24h` | El viaje dura mas de 24 h | 607 viajes |
+| `missing_end_location` | No hay coordenadas de destino | 8,007 viajes |
+
+- **Viajes de mas de 24 h:** 591 duran casi exactamente 25 h, el maximo,
+  y casi todos sin destino. Todo indica que el sistema cierra asi las
+  bicis no devueltas: la duracion no es un tiempo de viaje real.
+- **Viajes sin destino:** la mayoria duran lo normal (mediana de 26
+  minutos) y 91% son en bici electrica, que puede dejarse fuera de una
+  estacion. Son viajes reales; borrarlos subestimaria la demanda.
+
+Para tiempos de viaje, filtra `exceeds_24h`; para contar demanda, usa
+todo:
+
+```sql
+SELECT ROUND(AVG(trip_duration_minutes), 2) AS duracion_promedio_min
+FROM citibike.trips
+WHERE source_month = 202602 AND NOT exceeds_24h  -- 11.15 en vez de 11.89
 ```
 
 ## Carga idempotente por mes

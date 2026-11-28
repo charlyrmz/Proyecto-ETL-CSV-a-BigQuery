@@ -7,6 +7,7 @@ import pytest
 
 from citibike_etl.extract import extract_trips
 from citibike_etl.transform import (
+    add_quality_flags,
     add_trip_duration_minutes,
     clean_trips,
     drop_duplicate_rides,
@@ -182,3 +183,30 @@ def test_conserva_ids_nulos():
     df = normalize_station_fields(_stations([None, "3776.1"]))
     assert pd.isna(df.loc[0, "start_station_id"])
     assert df.loc[1, "start_station_id"] == "3776.10"
+
+
+# --- Columnas de calidad ----------------------------------------------------
+
+
+def test_marca_viajes_de_mas_de_24_horas():
+    df = add_quality_flags(
+        pd.DataFrame({"trip_duration_minutes": [10.0, 1440.0, 1440.5, 1500.0], "end_lat": 40.7, "end_lng": -74.0})
+    )
+    assert df["exceeds_24h"].tolist() == [False, False, True, True]
+
+
+def test_marca_viajes_sin_coordenadas_de_destino():
+    df = add_quality_flags(
+        pd.DataFrame(
+            {"trip_duration_minutes": 10.0, "end_lat": [40.7, None, 40.7], "end_lng": [-74.0, -74.0, None]}
+        )
+    )
+    assert df["missing_end_location"].tolist() == [False, True, True]
+
+
+def test_clean_trips_marca_sin_borrar(raw_df):
+    df = clean_trips(raw_df)
+    # Las mismas 3 filas validas del fixture (R001, R002, R003): marcar no borra.
+    assert len(df) == 3
+    assert df["exceeds_24h"].dtype == bool
+    assert df["missing_end_location"].dtype == bool

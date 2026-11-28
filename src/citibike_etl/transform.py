@@ -17,6 +17,8 @@ Reglas de limpieza aplicadas, en orden:
    por si llegara a aparecer un valor que no reconocemos.
 7. Normalizacion de IDs y nombres de estacion, para que una misma
    estacion no aparezca escrita de dos formas.
+8. Columnas de calidad (exceeds_24h, missing_end_location): marcan
+   viajes dudosos sin borrarlos.
 
 Cada paso se expone como funcion independiente para poder probarlo por
 separado en los tests, y clean_trips() las encadena todas.
@@ -89,6 +91,29 @@ def normalize_station_fields(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+# En febrero de 2026, 591 viajes duran exactamente ~25 h y casi todos sin
+# destino: todo indica que el sistema cierra asi las bicis no devueltas.
+MAX_PLAUSIBLE_TRIP_MINUTES = 24 * 60
+
+
+def add_quality_flags(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Marca viajes con datos dudosos en vez de borrarlos.
+
+    - exceeds_24h: la duracion supera 24 h. Probablemente una bici no
+      devuelta; su duracion no es un tiempo de viaje real.
+    - missing_end_location: no hay coordenadas de destino.
+
+    Son viajes que si ocurrieron (casi todos los que no tienen destino son
+    de bici electrica y duran lo normal), asi que se conservan. Quien
+    analice decide: para tiempos de viaje se filtran, para demanda no.
+    """
+    df = df.copy()
+    df["exceeds_24h"] = df["trip_duration_minutes"] > MAX_PLAUSIBLE_TRIP_MINUTES
+    df["missing_end_location"] = df["end_lat"].isna() | df["end_lng"].isna()
+    return df
+
+
 def drop_duplicate_rides(df: pd.DataFrame) -> pd.DataFrame:
     """Elimina filas con ride_id repetido, conservando la primera aparicion."""
     return df.drop_duplicates(subset="ride_id", keep="first")
@@ -133,4 +158,5 @@ def clean_trips(df: pd.DataFrame) -> pd.DataFrame:
     df = drop_invalid_durations(df)
     df = filter_valid_categories(df)
     df = normalize_station_fields(df)
+    df = add_quality_flags(df)
     return df.reset_index(drop=True)
