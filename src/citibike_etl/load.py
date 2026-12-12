@@ -124,6 +124,15 @@ def load_to_bigquery(
         # WRITE_TRUNCATE con cero filas vaciaria el mes ya cargado.
         raise ValueError(f"No hay filas para cargar en el mes {source_month}.")
 
+    # Se cargan exactamente las columnas de TABLE_SCHEMA. Una columna extra
+    # (por ejemplo, una nueva en el CSV de Citi Bike) se descarta aqui; si no,
+    # ALLOW_FIELD_ADDITION la agregaria a la tabla con un tipo adivinado.
+    columns = [field.name for field in TABLE_SCHEMA if field.name != PARTITION_FIELD]
+    missing = sorted(set(columns) - set(df.columns))
+    if missing:
+        raise ValueError(f"Al DataFrame le faltan columnas del esquema: {missing}.")
+    df = df[columns]
+
     client = bigquery.Client(project=config.project_id, location=config.location)
 
     ensure_dataset(client, config)

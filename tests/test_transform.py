@@ -2,13 +2,17 @@
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from citibike_etl.extract import extract_trips
+from citibike_etl.load import PARTITION_FIELD, TABLE_SCHEMA
 from citibike_etl.transform import (
+    TimestampParseError,
     add_quality_flags,
     add_trip_duration_minutes,
+    check_parse_rate,
     clean_trips,
     drop_duplicate_rides,
     drop_invalid_durations,
@@ -205,8 +209,93 @@ def test_marca_viajes_sin_coordenadas_de_destino():
 
 
 def test_clean_trips_marca_sin_borrar(raw_df):
-    df = clean_trips(raw_df)
-    # Las mismas 3 filas validas del fixture (R001, R002, R003): marcar no borra.
-    assert len(df) == 3
+    largo = _like_r001(raw_df, ride_id="LARGO", ended_at="2025-05-02 09:00:00")
+    sin_destino = _like_r001(raw_df, ride_id="SIN_DESTINO")
+    raw = pd.concat([raw_df, largo, sin_destino], ignore_index=True)
+    raw.loc[raw["ride_id"] == "SIN_DESTINO", ["end_lat", "end_lng"]] = np.nan
+    df = clean_trips(raw)
+
+    # Las 3 filas validas del fixture mas las 2 dudosas: marcar no borra.
+    assert sorted(df["ride_id"]) == ["LARGO", "R001", "R002", "R003", "SIN_DESTINO"]
+    marcadas = df.set_index("ride_id")
+    assert marcadas.loc["LARGO", "exceeds_24h"]
+    assert marcadas.loc["SIN_DESTINO", "missing_end_location"]
     assert df["exceeds_24h"].dtype == bool
     assert df["missing_end_location"].dtype == bool
+
+
+# --- Casos encontrados en la revision independiente ------------------------
+
+
+def _like_r001(raw_df, **overrides):
+    """Una fila igual a R001 (viaje valido de 15 min) con algunos campos cambiados."""
+    row = raw_df[raw_df["ride_id"] == "R001"].head(1).copy()
+    for column, value in overrides.items():
+        row[column] = value
+    return row
+
+
+def test_parse_datetimes_acepta_horas_con_y_sin_milisegundos():
+    # Formato real de Citi Bike (con milisegundos) mezclado con otros. Sin
+    # format="ISO8601", pandas convertia en nulo lo que no coincidiera con
+    # el primer valor.
+    df = parse_datetimes(
+        _trips(
+            ("2026-02-06 17:20:08.324", "2026-02-06 17:30:00.000"),
+            ("2026-02-06 17:20:08", "2026-02-06 17:30:00"),
+            ("2026-02-06T17:20:08", "2026-02-06T17:30:00"),
+        )
+    )
+    assert df["started_at"].notna().all()
+    assert df["ended_at"].notna().all()
+    assert df.loc[0, "started_at"] == pd.Timestamp("2026-02-06 22:20:08.324", tz="UTC")
+
+
+def test_viaje_que_cruza_el_atraso_de_reloj_no_queda_negativo():
+    # 01:50 en horario de verano -> 01:10 ya en horario estandar: 20 minutos.
+    df = parse_datetimes(_trips(("2026-11-01 01:50:00", "2026-11-01 01:10:00")))
+    df = add_trip_duration_minutes(df)
+    assert df.loc[0, "trip_duration_minutes"] == 20
+
+
+def test_check_parse_rate_falla_si_muchas_horas_no_se_leen():
+    raw = _trips(("2026-02-01 08:00:00", "no-es-fecha"), ("2026-02-01 08:00:00", "2026-02-01 08:10:00"))
+    with pytest.raises(TimestampParseError):
+        check_parse_rate(raw, parse_datetimes(raw))
+
+
+def test_check_parse_rate_no_cuenta_celdas_vacias(raw_df):
+    # R006 trae started_at vacio: es un dato faltante, no un formato raro.
+    assert check_parse_rate(raw_df, parse_datetimes(raw_df)) == 0
+
+
+def test_clean_trips_descarta_ride_id_nulos(raw_df):
+    nulos = pd.concat([_like_r001(raw_df, ride_id=None)] * 2, ignore_index=True)
+    df = clean_trips(pd.concat([raw_df, nulos], ignore_index=True))
+    assert df["ride_id"].notna().all()
+    assert len(df) == 3
+
+
+def test_clean_trips_conserva_la_copia_valida_de_un_duplicado(raw_df):
+    invalida = _like_r001(raw_df, ride_id="X", rideable_type="scooter")
+    valida = _like_r001(raw_df, ride_id="X")
+    df = clean_trips(pd.concat([raw_df, invalida, valida], ignore_index=True))
+    assert (df["ride_id"] == "X").sum() == 1
+
+
+def test_clean_trips_avisa_categorias_no_reconocidas(raw_df, caplog):
+    with caplog.at_level("WARNING", logger="citibike_etl.transform"):
+        clean_trips(raw_df)
+    assert "scooter" in caplog.text
+
+
+def test_estacion_vacia_queda_nula():
+    df = normalize_station_fields(_stations(["  ", "_"], [" ", "Est"]))
+    assert df["start_station_id"].isna().all()
+    assert pd.isna(df.loc[0, "start_station_name"])
+
+
+def test_clean_trips_devuelve_las_columnas_del_esquema_de_bigquery(raw_df):
+    df = clean_trips(raw_df)
+    esperadas = [field.name for field in TABLE_SCHEMA if field.name != PARTITION_FIELD]
+    assert sorted(df.columns) == sorted(esperadas)

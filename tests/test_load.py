@@ -7,9 +7,10 @@ import pytest
 from google.cloud import bigquery
 
 from citibike_etl.config import BigQueryConfig
-from citibike_etl.load import ensure_table, load_to_bigquery
+from citibike_etl.load import PARTITION_FIELD, TABLE_SCHEMA, ensure_table, load_to_bigquery
 
 CONFIG = BigQueryConfig(project_id="proyecto", dataset_id="citibike", table_id="trips")
+SCHEMA_COLUMNS = [field.name for field in TABLE_SCHEMA if field.name != PARTITION_FIELD]
 
 
 @pytest.fixture
@@ -23,7 +24,25 @@ def client():
 
 @pytest.fixture
 def df():
-    return pd.DataFrame({"ride_id": ["A1", "A2"]})
+    """Dos filas con todas las columnas del esquema (los valores dan igual: el cliente es simulado)."""
+    frame = pd.DataFrame({column: [None, None] for column in SCHEMA_COLUMNS})
+    frame["ride_id"] = ["A1", "A2"]
+    return frame
+
+
+def test_carga_solo_las_columnas_del_esquema(client, df):
+    load_to_bigquery(df.assign(columna_nueva=1), CONFIG, 202602)
+
+    loaded = client.load_table_from_dataframe.call_args.args[0]
+    assert list(loaded.columns) == SCHEMA_COLUMNS + [PARTITION_FIELD]
+
+
+def test_falta_una_columna_del_esquema_falla_sin_tocar_bigquery(client, df):
+    with pytest.raises(ValueError, match="trip_duration_minutes"):
+        load_to_bigquery(df.drop(columns="trip_duration_minutes"), CONFIG, 202602)
+
+    client.create_table.assert_not_called()
+    client.load_table_from_dataframe.assert_not_called()
 
 
 def test_carga_solo_reemplaza_la_particion_del_mes(client, df):

@@ -4,48 +4,57 @@ Etapa de transformacion (Transform) del pipeline ETL.
 Reglas de limpieza aplicadas, en orden:
 
 1. Conversion de tipos: started_at y ended_at de texto a datetime,
-   interpretados como hora de Nueva York y convertidos a UTC.
-2. Eliminacion de filas con ride_id duplicado (puede pasar si se
-   concatenan varios CSV o si Citi Bike publica un registro dos veces).
-3. Eliminacion de filas con started_at o ended_at nulos (un viaje sin
+   interpretados como hora de Nueva York y convertidos a UTC. Si una
+   proporcion anormal de horas no se puede leer, el pipeline se detiene.
+2. Eliminacion de filas con started_at o ended_at nulos (un viaje sin
    tiempo de inicio o fin no es analizable).
+3. Calculo de una columna nueva: trip_duration_minutes.
 4. Eliminacion de viajes con duracion negativa o igual a cero (el viaje
    termino antes o al mismo tiempo en que empezo, lo cual indica un
    error de registro, no un viaje real).
-5. Calculo de una columna nueva: trip_duration_minutes.
-6. Filtrado de valores fuera de rango en rideable_type y member_casual,
-   por si llegara a aparecer un valor que no reconocemos.
-7. Normalizacion de IDs y nombres de estacion, para que una misma
+5. Filtrado de valores fuera de rango en rideable_type y member_casual,
+   por si llegara a aparecer un valor que no reconocemos (se avisa en el log).
+6. Eliminacion de filas sin ride_id.
+7. Eliminacion de filas con ride_id duplicado (puede pasar si se
+   concatenan varios CSV o si Citi Bike publica un registro dos veces).
+   Va despues de las validaciones: asi, si de un viaje llegan una copia
+   invalida y una valida, se conserva la valida.
+8. Normalizacion de IDs y nombres de estacion, para que una misma
    estacion no aparezca escrita de dos formas.
-8. Columnas de calidad (exceeds_24h, missing_end_location): marcan
+9. Columnas de calidad (exceeds_24h, missing_end_location): marcan
    viajes dudosos sin borrarlos.
 
 Cada paso se expone como funcion independiente para poder probarlo por
-separado en los tests, y clean_trips() las encadena todas.
+separado en los tests, y clean_trips() las encadena todas, registrando en
+el log cuantas filas descarta cada regla.
 """
 
 from __future__ import annotations
+
+import logging
 
 import numpy as np
 import pandas as pd
 
 from citibike_etl.config import SOURCE_TIMEZONE, VALID_MEMBER_TYPES, VALID_RIDEABLE_TYPES
 
+logger = logging.getLogger(__name__)
 
-def _local_to_utc(naive: pd.Series) -> pd.Series:
-    """
-    Interpreta horas locales de Nueva York (sin zona) y las pasa a UTC.
+# Proporcion maxima de horas que pueden venir escritas y aun asi no leerse.
+# En febrero de 2026 no hay ninguna; si un mes supera este limite, lo mas
+# probable es un cambio de formato y es mejor detenerse que perder filas.
+MAX_UNPARSEABLE_FRACTION = 0.001
 
-    Dos casos especiales por el horario de verano:
-    - Cuando el reloj se atrasa (noviembre), la hora 01:00-01:59 ocurre
-      dos veces y el CSV no dice cual. Asumimos la primera (horario de
-      verano). El error maximo es de una hora, en unas pocas filas al ano.
-    - Cuando el reloj se adelanta (marzo), 02:00-02:59 no existe. Si
-      llega una hora asi, la movemos al primer instante valido (03:00).
-    """
+
+class TimestampParseError(Exception):
+    """Se lanza cuando demasiadas horas del CSV no se pueden interpretar."""
+
+
+def _localize(naive: pd.Series, *, ambiguous_as_dst: bool) -> pd.Series:
+    """Interpreta horas locales de Nueva York (sin zona) y las pasa a UTC."""
     return naive.dt.tz_localize(
         SOURCE_TIMEZONE,
-        ambiguous=np.ones(len(naive), dtype=bool),
+        ambiguous=np.full(len(naive), ambiguous_as_dst, dtype=bool),
         nonexistent="shift_forward",
     ).dt.tz_convert("UTC")
 
@@ -58,12 +67,49 @@ def parse_datetimes(df: pd.DataFrame) -> pd.DataFrame:
     mandamos una hora "ingenua" (sin zona), asume que ya es UTC, y un
     viaje de las 08:00 en Nueva York quedaria registrado como si fuera
     4 o 5 horas antes. Por eso localizamos primero y luego convertimos.
+
+    format="ISO8601" acepta horas con y sin milisegundos en la misma
+    columna. Sin el, pandas deduce el formato del primer valor y convierte
+    en nulo, sin avisar, todo lo que no coincida.
+
+    Casos especiales por el horario de verano:
+    - Cuando el reloj se adelanta (marzo), 02:00-02:59 no existe. Si llega
+      una hora asi, la movemos al primer instante valido (03:00).
+    - Cuando el reloj se atrasa (noviembre), 01:00-01:59 ocurre dos veces y
+      el CSV no dice cual. Asumimos la primera (horario de verano), salvo
+      que el fin del viaje quede antes del inicio: entonces el fin es la
+      segunda (horario estandar). Ejemplo: 01:50 -> 01:10 es un viaje de
+      20 minutos, no uno de -40. En los viajes que quedan dudosos el error
+      maximo es de una hora.
     """
     df = df.copy()
-    for column in ("started_at", "ended_at"):
-        naive = pd.to_datetime(df[column], errors="coerce")
-        df[column] = _local_to_utc(naive)
+    started = pd.to_datetime(df["started_at"], errors="coerce", format="ISO8601")
+    ended = pd.to_datetime(df["ended_at"], errors="coerce", format="ISO8601")
+
+    df["started_at"] = _localize(started, ambiguous_as_dst=True)
+    ended_dst = _localize(ended, ambiguous_as_dst=True)
+    ended_std = _localize(ended, ambiguous_as_dst=False)
+    # Fuera de la hora repetida, ended_dst y ended_std son el mismo instante.
+    df["ended_at"] = ended_dst.where(~(ended_dst < df["started_at"]), ended_std)
     return df
+
+
+def check_parse_rate(raw: pd.DataFrame, parsed: pd.DataFrame) -> int:
+    """
+    Cuenta las horas que venian escritas pero no se pudieron leer.
+
+    Las celdas vacias no cuentan: esas ya venian sin dato. Si la proporcion
+    supera MAX_UNPARSEABLE_FRACTION se lanza TimestampParseError.
+    """
+    unparseable = 0
+    for column in ("started_at", "ended_at"):
+        unparseable += int((raw[column].notna() & parsed[column].isna()).sum())
+    if len(raw) and unparseable / len(raw) > MAX_UNPARSEABLE_FRACTION:
+        raise TimestampParseError(
+            f"{unparseable} horas de {len(raw)} filas no se pudieron interpretar. "
+            "Probablemente cambio el formato de started_at / ended_at en el CSV."
+        )
+    return unparseable
 
 
 STATION_ID_COLUMNS = ("start_station_id", "end_station_id")
@@ -81,13 +127,16 @@ def normalize_station_fields(df: pd.DataFrame) -> pd.DataFrame:
       espacio de mas ("Metropolitan Ave & Bedford Ave ").
     Sin normalizar, cualquier conteo por estacion parte esas estaciones en
     dos. IDs con otro formato (por ejemplo "HB101", de Hoboken) se dejan igual.
+    Un ID o nombre que queda vacio tras limpiarlo se guarda como nulo.
     """
     df = df.copy()
     for column in STATION_ID_COLUMNS:
         ids = df[column].str.strip().str.rstrip("_")
-        df[column] = ids.str.replace(r"^(\d+\.\d)$", r"\g<1>0", regex=True)
+        ids = ids.str.replace(r"^(\d+\.\d)$", r"\g<1>0", regex=True)
+        df[column] = ids.mask(ids == "")
     for column in STATION_NAME_COLUMNS:
-        df[column] = df[column].str.strip()
+        names = df[column].str.strip()
+        df[column] = names.mask(names == "")
     return df
 
 
@@ -119,6 +168,16 @@ def drop_duplicate_rides(df: pd.DataFrame) -> pd.DataFrame:
     return df.drop_duplicates(subset="ride_id", keep="first")
 
 
+def drop_missing_ride_ids(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Elimina filas sin ride_id.
+
+    Sin este paso, drop_duplicates trata todos los nulos como iguales:
+    varios viajes sin ID se juntarian en una sola fila y esa se cargaria.
+    """
+    return df.dropna(subset=["ride_id"])
+
+
 def drop_missing_timestamps(df: pd.DataFrame) -> pd.DataFrame:
     """Elimina filas donde started_at o ended_at quedaron nulos tras el parseo."""
     return df.dropna(subset=["started_at", "ended_at"])
@@ -138,9 +197,18 @@ def drop_invalid_durations(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def filter_valid_categories(df: pd.DataFrame) -> pd.DataFrame:
-    """Conserva solo filas con rideable_type y member_casual reconocidos."""
+    """
+    Conserva solo filas con rideable_type y member_casual reconocidos.
+
+    Los valores desconocidos se avisan en el log: si Citi Bike agrega un
+    tipo de bici nuevo, se nota en vez de perderse en silencio.
+    """
     mask_rideable = df["rideable_type"].isin(VALID_RIDEABLE_TYPES)
     mask_member = df["member_casual"].isin(VALID_MEMBER_TYPES)
+    for column, mask in (("rideable_type", mask_rideable), ("member_casual", mask_member)):
+        unknown = df.loc[~mask, column].value_counts(dropna=False)
+        if not unknown.empty:
+            logger.warning("Valores no reconocidos en %s: %s", column, unknown.to_dict())
     return df[mask_rideable & mask_member]
 
 
@@ -151,12 +219,25 @@ def clean_trips(df: pd.DataFrame) -> pd.DataFrame:
     Esta es la funcion que se usa en produccion; las funciones de arriba
     existen para poder probarlas (y entenderlas) una por una.
     """
-    df = parse_datetimes(df)
-    df = drop_duplicate_rides(df)
-    df = drop_missing_timestamps(df)
-    df = add_trip_duration_minutes(df)
-    df = drop_invalid_durations(df)
-    df = filter_valid_categories(df)
-    df = normalize_station_fields(df)
-    df = add_quality_flags(df)
+    parsed = parse_datetimes(df)
+    unparseable = check_parse_rate(df, parsed)
+    if unparseable:
+        logger.warning("Horas que no se pudieron interpretar: %s", unparseable)
+
+    steps = [
+        ("timestamps nulos", drop_missing_timestamps),
+        (None, add_trip_duration_minutes),
+        ("duracion <= 0", drop_invalid_durations),
+        ("categoria no reconocida", filter_valid_categories),
+        ("ride_id nulo", drop_missing_ride_ids),
+        ("ride_id duplicado", drop_duplicate_rides),
+        (None, normalize_station_fields),
+        (None, add_quality_flags),
+    ]
+    df = parsed
+    for rule, step in steps:
+        before = len(df)
+        df = step(df)
+        if rule is not None:
+            logger.info("Descartadas por %s: %s", rule, before - len(df))
     return df.reset_index(drop=True)
