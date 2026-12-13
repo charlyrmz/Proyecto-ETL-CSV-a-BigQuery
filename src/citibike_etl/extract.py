@@ -36,7 +36,19 @@ class SchemaMismatchError(Exception):
     """
 
 
-MONTHLY_FILE_PATTERN = re.compile(r"(\d{4})(0[1-9]|1[0-2])-citibike-tripdata(_\d+)?\.csv")
+# Citi Bike usa dos formas de numerar los CSV de un mes partido:
+# 202606-citibike-tripdata_1.csv (la de siempre) y, desde abril de 2026 en
+# algunos meses, 202610-citibike-tripdata-part1.csv.
+MONTHLY_FILE_PATTERN = re.compile(
+    r"(?P<year>\d{4})(?P<month>0[1-9]|1[0-2])-citibike-tripdata(?P<part>_\d+|-part\d+)?\.csv",
+    # Sin re.ASCII, \d acepta tambien digitos de otros alfabetos ("２", "١").
+    re.ASCII,
+)
+
+
+def file_name_format(match: re.Match) -> str:
+    """Devuelve "_N", "-partN" o "" (mes en un solo archivo) para un nombre ya reconocido."""
+    return re.sub(r"\d+", "N", match["part"] or "")
 
 
 def parse_source_month(csv_paths: list[str | Path]) -> int:
@@ -46,7 +58,9 @@ def parse_source_month(csv_paths: list[str | Path]) -> int:
     Como la carga reemplaza el mes completo, aqui se rechaza todo lo que
     dejaria ese mes mal o incompleto: archivos repetidos, de meses
     distintos, de Jersey City (prefijo JC-, que pisarian los de Nueva
-    York) o un mes partido al que le falta alguno de sus CSV.
+    York), un mes partido al que le falta alguno de sus CSV, o archivos
+    con los dos formatos de nombre (dos publicaciones del mismo mes: se
+    cargaria dos veces).
     """
     if not csv_paths:
         raise ValueError("Se necesita al menos un archivo CSV.")
@@ -57,16 +71,24 @@ def parse_source_month(csv_paths: list[str | Path]) -> int:
         raise ValueError("Hay archivos CSV repetidos.")
 
     months = set()
+    formats = set()
     for path in paths:
         match = MONTHLY_FILE_PATTERN.fullmatch(path.name)
         if match is None:
             raise ValueError(
                 f"Nombre de archivo no reconocido: {path.name}. Se espera "
-                "AAAAMM-citibike-tripdata.csv o AAAAMM-citibike-tripdata_N.csv."
+                "AAAAMM-citibike-tripdata.csv, AAAAMM-citibike-tripdata_N.csv "
+                "o AAAAMM-citibike-tripdata-partN.csv."
             )
-        months.add(match[1] + match[2])
+        months.add(match["year"] + match["month"])
+        formats.add(file_name_format(match))
     if len(months) > 1:
         raise ValueError(f"Los archivos son de meses distintos: {sorted(months)}.")
+    if len(formats) > 1:
+        raise ValueError(
+            f"Los archivos mezclan formatos de nombre ({sorted(formats)}): probablemente "
+            "son dos publicaciones del mismo mes. Deja solo una en la carpeta."
+        )
     month = months.pop()
 
     missing = [

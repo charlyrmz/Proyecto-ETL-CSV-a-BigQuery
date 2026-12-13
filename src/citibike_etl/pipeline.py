@@ -2,6 +2,10 @@
 Punto de entrada del pipeline ETL completo.
 
 Uso:
+    # Descarga el ZIP del mes, lo extrae a data/raw/202606/ y lo carga:
+    python -m citibike_etl.pipeline --month 202606
+
+    # O con CSV ya descargados (todos los del mes):
     python -m citibike_etl.pipeline data/raw/202602-citibike-tripdata_1.csv data/raw/202602-citibike-tripdata_2.csv
 
 Esto es deliberadamente un script simple, sin orquestador. La idea es
@@ -15,12 +19,14 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from pathlib import Path
 
 import pandas as pd
 from dotenv import load_dotenv
 from google.cloud import bigquery
 
-from citibike_etl.config import BigQueryConfig
+from citibike_etl.config import RAW_DATA_DIR, BigQueryConfig
+from citibike_etl.download import download_month, extract_month
 from citibike_etl.extract import extract_trips, parse_source_month
 from citibike_etl.load import load_to_bigquery
 from citibike_etl.transform import (
@@ -40,8 +46,9 @@ def extract_and_clean(csv_paths: list[str]) -> pd.DataFrame:
     Leer todos los CSV juntos y limpiarlos despues obliga a tener el mes
     completo en crudo en memoria: con un mes de verano (junio de 2026,
     5.4 millones de filas) el pico fue de 5.0 GB. Limpiando archivo por
-    archivo, lo crudo nunca pasa de un archivo (maximo un millon de filas)
-    y el pico bajo a 3.6 GB (ver README, "Memoria").
+    archivo, lo crudo nunca pasa de un archivo (un millon de filas, o 1.3
+    millones en el formato -partN) y el pico bajo a 3.6 GB (ver README,
+    "Memoria").
 
     Lo que depende del mes completo se hace al final, sobre la suma:
     - el umbral de horas ilegibles (check_parse_rate), para que un ultimo
@@ -98,7 +105,7 @@ def run_pipeline(csv_paths: list[str], client: bigquery.Client | None = None) ->
     # reemplaza, asi que se comprueba contra el contenido.
     outside = check_source_month(clean_df, source_month)
     if outside:
-        logger.warning("Viajes que terminan fuera del mes %s: %s", source_month, outside)
+        logger.warning("Viajes que ni empiezan ni terminan en el mes %s: %s", source_month, outside)
 
     logger.info("Iniciando carga a BigQuery")
     config = BigQueryConfig.from_env()
@@ -106,7 +113,24 @@ def run_pipeline(csv_paths: list[str], client: bigquery.Client | None = None) ->
     logger.info("Carga completada en %s (particion %s)", config.full_table_id, source_month)
 
 
-def main() -> None:
+def run_month(
+    month: int,
+    client: bigquery.Client | None = None,
+    raw_dir: Path = RAW_DATA_DIR,
+) -> None:
+    """
+    Corre un mes completo desde el bucket: descarga, extrae y corre el ETL.
+
+    Los CSV que se procesan son los que lista el ZIP (ver download.py), no
+    los que haya en la carpeta. Volver a correr un mes no lo descarga de
+    nuevo si el ZIP ya esta completo, y la carga reemplaza su particion.
+    """
+    zip_path = download_month(month, raw_dir=raw_dir)
+    csv_paths = extract_month(zip_path, month)
+    run_pipeline([str(path) for path in csv_paths], client=client)
+
+
+def main(argv: list[str] | None = None) -> None:
     # Lee el archivo .env (si existe) y lo vuelca a variables de entorno.
     # Se hace aqui, en el punto de entrada, y no al importar config.py:
     # asi los tests nunca leen tu .env real por accidente. Las variables
@@ -116,12 +140,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Pipeline ETL de Citi Bike: CSV a BigQuery")
     parser.add_argument(
         "csv_paths",
-        nargs="+",
+        nargs="*",
         help="Ruta(s) a los CSV crudos de Citi Bike de un mismo mes (un mes puede venir partido en varios archivos)",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--month",
+        type=int,
+        help="Mes AAAAMM a descargar del bucket publico y cargar (desde 202401), en vez de pasar CSV",
+    )
+    args = parser.parse_args(argv)
+    if bool(args.csv_paths) == (args.month is not None):
+        parser.error("indica los CSV de un mes o --month AAAAMM, pero no ambos")
 
-    run_pipeline(args.csv_paths)
+    if args.month is not None:
+        run_month(args.month)
+    else:
+        run_pipeline(args.csv_paths)
 
 
 if __name__ == "__main__":

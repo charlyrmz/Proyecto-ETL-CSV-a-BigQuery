@@ -125,18 +125,21 @@ def check_parse_rate(unparseable: int, total_rows: int) -> None:
 
 
 class SourceMonthMismatchError(Exception):
-    """Se lanza cuando los viajes no terminan en el mes que dice el nombre del archivo."""
+    """Se lanza cuando los viajes ni empiezan ni terminan en el mes que dice el nombre del archivo."""
 
 
-# Proporcion maxima de viajes que pueden terminar fuera del mes del archivo.
-# Citi Bike asigna cada viaje al mes en que termino: en febrero y junio de
-# 2026 el 100% de ended_at cae en el mes del archivo.
+# Proporcion maxima de viajes que pueden caer fuera del mes del archivo.
 MAX_OUT_OF_MONTH_FRACTION = 0.001
+
+
+def _local_month(timestamps: pd.Series) -> pd.Series:
+    local = timestamps.dt.tz_convert(SOURCE_TIMEZONE)
+    return local.dt.year * 100 + local.dt.month
 
 
 def check_source_month(df: pd.DataFrame, source_month: int) -> int:
     """
-    Cuenta los viajes cuyo ended_at no cae en source_month (AAAAMM).
+    Cuenta los viajes que ni empiezan ni terminan en source_month (AAAAMM).
 
     La particion de BigQuery se decide por el nombre del archivo. Si un
     archivo trae los viajes de otro mes (por ejemplo, renombrado a mano),
@@ -144,15 +147,23 @@ def check_source_month(df: pd.DataFrame, source_month: int) -> int:
     proporcion supera MAX_OUT_OF_MONTH_FRACTION se lanza
     SourceMonthMismatchError.
 
+    Un viaje cuenta como del mes si empieza o termina en el, porque Citi
+    Bike usa dos reglas segun el formato del ZIP: el formato de siempre
+    (_N.csv) asigna cada viaje al mes en que termino, y el nuevo
+    (-partN.csv) al mes en que empezo. Asi la validacion no depende de cual
+    use cada mes.
+
     Se compara en hora de Nueva York, no en UTC: un viaje que termina el
     28 de febrero a las 23:30 en Nueva York es de febrero, aunque en UTC
     ya sea 1 de marzo.
     """
-    local = df["ended_at"].dt.tz_convert(SOURCE_TIMEZONE)
-    outside = int((local.dt.year * 100 + local.dt.month != source_month).sum())
+    in_month = (_local_month(df["started_at"]) == source_month) | (
+        _local_month(df["ended_at"]) == source_month
+    )
+    outside = int((~in_month).sum())
     if len(df) and outside / len(df) > MAX_OUT_OF_MONTH_FRACTION:
         raise SourceMonthMismatchError(
-            f"{outside} de {len(df)} viajes no terminan en el mes {source_month}. "
+            f"{outside} de {len(df)} viajes ni empiezan ni terminan en el mes {source_month}. "
             "Revisa que el nombre del archivo corresponda a su contenido."
         )
     return outside

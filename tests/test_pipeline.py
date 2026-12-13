@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from citibike_etl.pipeline import extract_and_clean, run_pipeline
+from citibike_etl.pipeline import extract_and_clean, main, run_month, run_pipeline
 from citibike_etl.transform import SourceMonthMismatchError, TimestampParseError
 
 SAMPLE_CSV = Path(__file__).parent / "fixtures" / "sample_trips.csv"
@@ -161,3 +161,55 @@ def test_importar_pipeline_no_configura_el_logging():
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
 
     assert result.stdout.strip() == "0"
+
+
+# --- Un mes completo desde el bucket y linea de comandos ---------------------
+
+
+def test_run_month_descarga_extrae_y_corre_el_mes(tmp_path):
+    csv_paths = [tmp_path / "202606-citibike-tripdata_1.csv", tmp_path / "202606-citibike-tripdata_2.csv"]
+    client = object()
+    with (
+        patch("citibike_etl.pipeline.download_month", return_value=tmp_path / "x.zip") as download,
+        patch("citibike_etl.pipeline.extract_month", return_value=csv_paths) as extract,
+        patch("citibike_etl.pipeline.run_pipeline") as run,
+    ):
+        run_month(202606, client=client, raw_dir=tmp_path)
+
+    download.assert_called_once_with(202606, raw_dir=tmp_path)
+    extract.assert_called_once_with(tmp_path / "x.zip", 202606)
+    # Los CSV que se procesan son los que dice el ZIP, en su orden.
+    run.assert_called_once_with([str(p) for p in csv_paths], client=client)
+
+
+@pytest.fixture
+def cli():
+    """main() sin leer el .env real y sin correr el pipeline."""
+    with (
+        patch("citibike_etl.pipeline.load_dotenv"),
+        patch("citibike_etl.pipeline.run_month") as run_month_,
+        patch("citibike_etl.pipeline.run_pipeline") as run_pipeline_,
+    ):
+        yield run_month_, run_pipeline_
+
+
+def test_cli_con_month_corre_el_mes(cli):
+    run_month_, run_pipeline_ = cli
+    main(["--month", "202606"])
+
+    run_month_.assert_called_once_with(202606)
+    run_pipeline_.assert_not_called()
+
+
+def test_cli_con_rutas_corre_esos_csv(cli):
+    run_month_, run_pipeline_ = cli
+    main(["a_1.csv", "a_2.csv"])
+
+    run_pipeline_.assert_called_once_with(["a_1.csv", "a_2.csv"])
+    run_month_.assert_not_called()
+
+
+@pytest.mark.parametrize("argv", [[], ["--month", "202606", "a_1.csv"]])
+def test_cli_exige_rutas_o_month_pero_no_ambos(cli, argv):
+    with pytest.raises(SystemExit):
+        main(argv)

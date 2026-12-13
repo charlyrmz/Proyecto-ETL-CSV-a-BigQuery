@@ -20,7 +20,7 @@ cada etapa, verificadas con datos reales.
 ## Arquitectura
 
 ```
-CSV (bucket público de Citi Bike) -> extract.py -> transform.py -> load.py -> BigQuery
+ZIP del mes (bucket público de Citi Bike) -> download.py -> extract.py -> transform.py -> load.py -> BigQuery
 ```
 
 Cada etapa vive en su propio módulo, en vez de un solo script. Así la
@@ -30,6 +30,7 @@ sin necesitar una conexión real a Google Cloud.
 ```
 src/citibike_etl/
 ├── config.py      # rutas, esquema esperado, configuración de BigQuery
+├── download.py    # descarga el ZIP del mes y extrae sus CSV, validados contra la lista del ZIP
 ├── extract.py     # lee los CSV, valida columnas y obtiene el mes del nombre del archivo
 ├── transform.py   # limpieza de datos con pandas
 ├── load.py        # carga el mes limpio a su partición en BigQuery
@@ -41,11 +42,22 @@ src/citibike_etl/
 Datos históricos de viajes de Citi Bike, publicados de forma abierta en
 https://s3.amazonaws.com/tripdata/index.html
 
-Cada ZIP corresponde a un mes. Los meses con más de un millón de viajes
-vienen partidos en varios CSV dentro del mismo ZIP (por ejemplo
-`202602-citibike-tripdata_1.csv` y `_2.csv`); el pipeline acepta todos los
-archivos de un mes en una sola corrida. El esquema de columnas vigente
-desde febrero de 2021 es:
+Desde enero de 2024 hay un ZIP por mes (`202606-citibike-tripdata.zip`);
+los años anteriores vienen en un solo ZIP anual. Los meses grandes vienen
+partidos en varios CSV, y Citi Bike usa dos formatos que alterna sin
+aviso (revisé los 35 ZIP mensuales de 2024 a noviembre de 2026):
+
+| | Formato de siempre | Formato nuevo (202604, 202610, 202611) |
+|---|---|---|
+| Nombre de los CSV | `202606-citibike-tripdata_1.csv` | `202610-citibike-tripdata-part1.csv` |
+| Partes | de un millón de filas; la última, el resto | el mes en cuartos (≈1.27 millones de filas cada una en octubre) |
+| Compresión del ZIP | ninguna: el ZIP pesa lo mismo que los CSV | deflate: 300 MB de ZIP con 961 MB de CSV |
+| `ride_id` | 16 caracteres hexadecimales | número de 19 dígitos (desde 202610) |
+| Mes de cada viaje | el mes en que **terminó** | el mes en que **empezó** |
+
+El pipeline acepta los dos formatos, pero no ambos en un mismo mes (ver
+"Descarga"). El esquema de columnas, vigente desde febrero de 2021, es el
+mismo en los dos:
 
 | Columna | Tipo | Descripción |
 |---|---|---|
@@ -110,9 +122,12 @@ Parquet que hace la carga (pico de memoria comprometida del proceso):
 | **Archivo por archivo (elegida)** | **3.61 GB** | 49 s |
 
 Se eligió leer y limpiar cada CSV por separado y unir solo los resultados
-limpios: lo crudo nunca pasa de un archivo, que Citi Bike corta en un millón
-de filas. El pico baja de 5.0 a 3.6 GB; el pipeline final, medido aparte,
-queda en 3.4 GB. Produce exactamente el mismo resultado que antes
+limpios: lo crudo nunca pasa de un archivo. El pico baja de 5.0 a 3.6 GB;
+el pipeline final, medido aparte, queda en 3.4 GB. Con el formato nuevo,
+cuyas partes traen 27% más filas, octubre de 2026 (5,088,365 viajes en
+cuatro partes) quedó en 3.3 GB. Ojo: en ese formato cada parte es un
+cuarto del mes, sin tope fijo; un mes de 6 millones de viajes traería
+partes de 1.5 millones, así que 3.3 GB no es un máximo garantizado. Produce exactamente el mismo resultado que antes
 (comparado con una huella del DataFrame en febrero y junio).
 
 Los tiempos solo sirven para comparar variantes de una misma corrida:
@@ -124,6 +139,70 @@ DataFrame ya limpio (2.5 → 1.0 GB). Pero no bajó el pico, que lo marcan
 los pasos intermedios: en la medición por etapas, solo deduplicar el mes
 con texto pyarrow sumó 0.9 GB. Se descartó por ahora; vale la pena volver a
 medirlo con pandas 3, que usa por defecto un tipo de texto respaldado por pyarrow.
+
+### Descarga: la lista del ZIP es la autoridad
+
+`python -m citibike_etl.pipeline --month 202606` descarga el ZIP a
+`data/raw/202606/`, lo extrae y corre el mes. Lo que se procesa es lo que
+el ZIP dice que trae, no lo que haya en la carpeta:
+
+- **Descarga verificable.** Se escribe en un archivo `.part` y se renombra
+  al terminar, así que una descarga cortada nunca parece completa; los
+  bytes recibidos se comparan con el `Content-Length`. El ETag de S3 no
+  sirve para verificar: en archivos subidos por partes no es el MD5 del
+  contenido. Si el ZIP ya está completo, no se vuelve a descargar.
+- **Contenido validado antes de extraer.** Todas las entradas deben ser
+  CSV del mes, de un solo formato y con numeración continua (1 a N).
+  Cualquier otra cosa detiene el pipeline sin extraer nada: una entrada
+  extra, una parte faltante, un nombre con carpeta (`../`, `__MACOSX/`).
+  Esto último también evita escribir fuera de la carpeta del mes.
+- **Sin restos de otra publicación.** Si en la carpeta hay CSV del mes que
+  no vienen en el ZIP (por ejemplo `_1.csv` junto a `-part1.csv`), el
+  pipeline se detiene en vez de mezclarlos, y no los borra por su cuenta.
+- **Integridad.** `zipfile` verifica el CRC-32 de cada CSV al extraerlo, y
+  se comprueba el espacio libre en disco antes de empezar. Si el CRC no
+  coincide, el ZIP se aparta como `.bad`: con el tamaño correcto, la
+  descarga lo daría por bueno y cada reintento fallaría igual.
+- **Solo las compresiones que usa Citi Bike.** Se aceptan "sin compresión"
+  y deflate. Con BZIP2 o LZMA, `zipfile` descomprime cada bloque entero en
+  memoria, y un ZIP malicioso podría agotar la RAM.
+- **Errores claros.** Pedir un mes que todavía no se publica da un error
+  que lo dice así, en vez de un 404 crudo.
+
+Probado con meses reales de los dos formatos: los CSV de junio extraídos
+por el pipeline son idénticos byte a byte a una extracción manual, y en
+abril y octubre cada parte trae su encabezado y termina en una fila completa.
+
+### El cambio de mes depende del formato
+
+Medí en qué mes empieza y termina cada viaje (hora de Nueva York) en cinco
+meses reales:
+
+| Archivo | Formato | Viajes | Empiezan en el mes | Terminan en el mes |
+|---|---|---|---|---|
+| 202602 | `_N` | 1,219,444 | 99.986% | **100%** |
+| 202604 | `-partN` | 3,860,371 | **100%** | 99.987% |
+| 202606 | `_N` | 5,384,468 | 99.988% | **100%** |
+| 202609 | `_N` | 4,982,855 | 99.989% | **100%** |
+| 202610 | `-partN` | 5,088,365 | **100%** | 99.971% |
+
+Cada formato asigna los viajes con una regla distinta, y eso afecta a los
+que cruzan la medianoche del último día del mes cuando el formato cambia:
+
+- **De `_N` a `-partN`** (septiembre → octubre de 2026): un viaje del 30 de
+  septiembre al 1 de octubre no está en ninguno de los dos archivos. El de
+  septiembre no trae viajes que terminen en octubre y el de octubre no trae
+  viajes que empiecen en septiembre: se pierden.
+- **De `-partN` a `_N`** (abril → mayo de 2026): un viaje del 30 de abril
+  al 1 de mayo estaría en los dos. Abril trae 512 viajes que terminan en
+  mayo; si mayo sigue su regla, también los trae (no lo verifiqué).
+
+Son del orden de cientos a 1,500 viajes por cambio de formato, entre el
+0.01% y el 0.03% del mes. Es una estimación hecha con los viajes que cruzan
+el fin de mes dentro de cada archivo (de 171 a 1,467): los que se pierden
+no se pueden contar, porque no están en ningún archivo. No se corrigen: el pipeline carga cada archivo
+tal como se publica, y moverlos entre particiones rompería la carga
+idempotente por mes. Para análisis que crucen el cambio de mes, conviene saberlo.
 
 ### IDs de estación
 
@@ -217,11 +296,12 @@ Como la carga reemplaza el mes completo, el pipeline se detiene antes de
 leer datos si los archivos son de meses distintos, están repetidos, son de
 Jersey City (`JC-`), o si en la carpeta hay otro CSV del mismo mes que no
 se incluyó. Después de limpiar, comprueba que el contenido corresponda al
-nombre: Citi Bike asigna cada viaje al mes en que terminó (en febrero y
-junio de 2026, el 100% de `ended_at` cae en el mes del archivo), así que si
-más del 0.1% de los viajes termina fuera de ese mes, en hora de Nueva York,
-el pipeline se detiene antes de cargar. Sin esta revisión, un archivo
-renombrado por error reemplazaría el mes equivocado. También se niega a
+nombre: si más del 0.1% de los viajes ni empieza ni termina en ese mes, en
+hora de Nueva York, el pipeline se detiene antes de cargar. Se acepta que
+empiece o termine porque cada formato usa una regla distinta (ver "El
+cambio de mes depende del formato"); en los cinco meses medidos no hay
+ningún viaje fuera. Sin esta revisión, un archivo renombrado por error
+reemplazaría el mes equivocado. También se niega a
 cargar un mes con cero filas, y envía
 exactamente las columnas del esquema definido en `load.py`: una columna
 nueva en el CSV no se agrega sola a la tabla.
@@ -264,31 +344,33 @@ agrega pytest y pip-audit.
 cp .env.example .env
 ```
 
-### 3. Descargar un mes de datos
+### 3. Correr un mes
 
-Desde https://s3.amazonaws.com/tripdata/index.html, descarga el ZIP de un
-mes (evita los que empiezan con `JC`, que son de Jersey City) y
-descomprime el o los CSV dentro de `data/raw/`.
+El pipeline descarga el ZIP del mes (desde 202401), lo extrae en
+`data/raw/AAAAMM/` y lo carga:
 
-### 4. Correr el pipeline
+```bash
+python -m citibike_etl.pipeline --month 202606
+```
 
-Pasa todos los CSV del mes en la misma corrida, con su nombre original
-(de ahí se obtiene el mes):
+Si ya tienes los CSV, pásalos todos en la misma corrida, con su nombre
+original (de ahí se obtiene el mes):
 
 ```bash
 python -m citibike_etl.pipeline data/raw/202602-citibike-tripdata_1.csv data/raw/202602-citibike-tripdata_2.csv
 ```
 
-### 5. Correr las pruebas
+### 4. Correr las pruebas
 
 ```bash
 pytest -v
 ```
 
 Las pruebas usan un CSV pequeño e inventado (`tests/fixtures/sample_trips.csv`)
-y casos construidos a mano para cada regla de limpieza. La carga se prueba
-con un cliente de BigQuery simulado: no se descarga el dataset real ni se
-conecta a Google Cloud.
+y casos construidos a mano para cada regla de limpieza. La descarga se
+prueba con un servidor simulado y ZIP pequeños creados en cada prueba, y la
+carga con un cliente de BigQuery simulado: no se descarga el dataset real ni
+se conecta a Google Cloud.
 
 ## Integración continua
 
@@ -303,10 +385,12 @@ Dependabot propone cada semana actualizaciones de dependencias y de acciones.
 
 ## Próximos pasos
 
-- Descarga y descompresión automática del ZIP mensual.
 - Backfill de varios meses históricos para probar la carga a escala.
 - Orquestación con Apache Airflow (programación, reintentos, monitoreo),
   demostrada con ese backfill.
+- Soporte para los ZIP anuales de antes de 2024, que tienen otra estructura.
+- Guardar el ETag de cada ZIP para detectar si Citi Bike vuelve a publicar
+  un mes con el mismo tamaño (hoy solo se compara el tamaño).
 - Modelado adicional de los datos cargados (por ejemplo, con dbt).
 
 ## Cómo se construyó
@@ -331,6 +415,11 @@ el pipeline contra datos reales y cuestionar los resultados:
   para conservarlos tal como se publican. Al revisarlos apareció algo más:
   36 estaciones venían escritas de dos formas (`3776.1` y `3776.10` son la
   misma) y se normalizan antes de cargar.
+- **Dos formatos sin aviso:** al automatizar la descarga, los meses que
+  parecían incompletos en el bucket resultaron venir comprimidos y con otro
+  formato de nombre, que el pipeline rechazaba. Al medirlos apareció que
+  ese formato asigna los viajes por su inicio y no por su fin; la
+  validación del mes se rediseñó para aceptar las dos reglas.
 - **Particiones que desaparecen:** en el sandbox de BigQuery, particionar
   por fecha borra los datos históricos al cargarlos, sin ningún error.
 - **Revisión independiente:** una revisión con un agente separado encontró

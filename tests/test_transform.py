@@ -319,31 +319,50 @@ def test_clean_trips_devuelve_las_columnas_del_esquema_de_bigquery(raw_df):
     assert sorted(df.columns) == sorted(esperadas)
 
 
-def _ended(*local_times):
-    """Viajes ya limpios: ended_at como hora de Nueva York convertida a UTC."""
-    ended = pd.to_datetime(pd.Series(local_times)).dt.tz_localize("America/New_York")
-    return pd.DataFrame({"ended_at": ended.dt.tz_convert("UTC")})
+def _trips_local(*pairs):
+    """Viajes ya limpios: (inicio, fin) en hora de Nueva York, convertidos a UTC."""
+    df = pd.DataFrame({"started_at": [a for a, _ in pairs], "ended_at": [b for _, b in pairs]})
+    for column in df:
+        df[column] = pd.to_datetime(df[column]).dt.tz_localize("America/New_York").dt.tz_convert("UTC")
+    return df
+
+
+TYPICAL = ("2026-02-10 08:00", "2026-02-10 08:15")
 
 
 def test_check_source_month_compara_en_hora_de_nueva_york():
     # 23:30 del 28 de febrero en Nueva York ya es 1 de marzo en UTC: cuenta como febrero.
-    df = _ended("2026-02-01 00:10", "2026-02-28 23:30")
+    df = _trips_local(("2026-02-28 23:10", "2026-02-28 23:30"))
+    assert check_source_month(df, 202602) == 0
+
+
+def test_check_source_month_acepta_las_dos_reglas_de_citi_bike():
+    # El formato viejo asigna cada viaje al mes en que termino; el nuevo, al
+    # mes en que empezo. Un viaje que cruza el cambio de mes es valido en ambos.
+    df = _trips_local(
+        ("2026-01-31 23:50", "2026-02-01 00:10"),  # termina en febrero
+        ("2026-02-28 23:50", "2026-03-01 00:20"),  # empieza en febrero
+    )
     assert check_source_month(df, 202602) == 0
 
 
 def test_check_source_month_cuenta_los_viajes_fuera_del_mes():
-    df = _ended(*["2026-02-10 08:00"] * 1999, "2026-03-01 00:30")
+    df = _trips_local(*[TYPICAL] * 1999, ("2026-03-01 00:10", "2026-03-01 00:30"))
     assert check_source_month(df, 202602) == 1
 
 
 def test_check_source_month_acepta_hasta_el_umbral():
     # 2 de 2,000 es 0.1% exacto: se avisa, pero no se detiene.
-    df = _ended(*["2026-02-10 08:00"] * 1998, "2026-03-01 00:30", "2026-01-31 23:00")
+    df = _trips_local(
+        *[TYPICAL] * 1998,
+        ("2026-03-01 00:10", "2026-03-01 00:30"),
+        ("2026-01-31 22:00", "2026-01-31 23:00"),
+    )
     assert check_source_month(df, 202602) == 2
 
 
 def test_check_source_month_falla_si_el_archivo_es_de_otro_mes():
     # Un archivo de marzo guardado con nombre de febrero.
-    df = _ended("2026-03-05 08:00", "2026-03-06 09:00")
+    df = _trips_local(("2026-03-05 08:00", "2026-03-05 08:20"), ("2026-03-06 09:00", "2026-03-06 09:30"))
     with pytest.raises(SourceMonthMismatchError, match="202602"):
         check_source_month(df, 202602)

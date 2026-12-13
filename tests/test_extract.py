@@ -116,3 +116,22 @@ def test_parse_source_month_rechaza_un_mes_incompleto(tmp_path):
 def test_parse_source_month_rechaza_lista_vacia():
     with pytest.raises(ValueError):
         parse_source_month([])
+
+
+def test_parse_source_month_acepta_el_formato_nuevo_de_partes(tmp_path):
+    # Desde abril de 2026 algunos meses vienen como -part1.csv, -part2.csv...
+    paths = _touch(tmp_path, "202610-citibike-tripdata-part1.csv", "202610-citibike-tripdata-part2.csv")
+    assert parse_source_month(paths) == 202610
+
+
+def test_parse_source_month_rechaza_un_mes_incompleto_en_formato_nuevo(tmp_path):
+    first, _ = _touch(tmp_path, "202610-citibike-tripdata-part1.csv", "202610-citibike-tripdata-part2.csv")
+    with pytest.raises(ValueError, match="part2.csv"):
+        parse_source_month([first])
+
+
+def test_parse_source_month_rechaza_formatos_mezclados(tmp_path):
+    # Dos publicaciones del mismo mes en la carpeta: se cargaria dos veces.
+    paths = _touch(tmp_path, "202604-citibike-tripdata_1.csv", "202604-citibike-tripdata-part1.csv")
+    with pytest.raises(ValueError, match="formatos"):
+        parse_source_month(paths)
