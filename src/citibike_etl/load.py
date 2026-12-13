@@ -104,6 +104,7 @@ def load_to_bigquery(
     df: pd.DataFrame,
     config: BigQueryConfig,
     source_month: int,
+    client: bigquery.Client | None = None,
 ) -> None:
     """
     Carga un mes a BigQuery reemplazando solo la particion de ese mes.
@@ -119,6 +120,10 @@ def load_to_bigquery(
         Configuracion de proyecto, dataset y tabla destino.
     source_month:
         Mes del archivo de origen como entero AAAAMM (ej. 202602).
+    client:
+        Cliente de BigQuery ya creado. Desde la linea de comandos se omite
+        y se crea uno con las credenciales del entorno; un orquestador como
+        Airflow pasa el suyo, con las credenciales de su conexion.
     """
     if df.empty:
         # WRITE_TRUNCATE con cero filas vaciaria el mes ya cargado.
@@ -133,7 +138,8 @@ def load_to_bigquery(
         raise ValueError(f"Al DataFrame le faltan columnas del esquema: {missing}.")
     df = df[columns]
 
-    client = bigquery.Client(project=config.project_id, location=config.location)
+    if client is None:
+        client = bigquery.Client(project=config.project_id, location=config.location)
 
     ensure_dataset(client, config)
     ensure_table(client, config)

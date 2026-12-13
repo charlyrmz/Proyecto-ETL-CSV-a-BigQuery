@@ -95,6 +95,25 @@ def test_tabla_existente_sin_particion_falla_sin_cargar(client, df):
     client.load_table_from_dataframe.assert_not_called()
 
 
+def test_usa_el_cliente_recibido_sin_crear_otro(df):
+    # Asi lo usara Airflow: el cliente viene del hook, con las credenciales de su conexion.
+    fake = MagicMock()
+    fake.create_table.side_effect = lambda table, exists_ok: table
+
+    with patch("citibike_etl.load.bigquery.Client") as client_class:
+        load_to_bigquery(df, CONFIG, 202602, client=fake)
+
+    client_class.assert_not_called()
+    fake.load_table_from_dataframe.assert_called_once()
+
+
+def test_sin_cliente_crea_uno_con_proyecto_y_region(client, df):
+    with patch("citibike_etl.load.bigquery.Client", return_value=client) as client_class:
+        load_to_bigquery(df, CONFIG, 202602)
+
+    client_class.assert_called_once_with(project="proyecto", location="US")
+
+
 def test_tabla_existente_con_otra_particion_falla():
     fake = MagicMock()
     other = bigquery.Table(CONFIG.full_table_id)

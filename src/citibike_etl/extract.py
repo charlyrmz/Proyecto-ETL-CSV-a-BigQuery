@@ -124,19 +124,3 @@ def extract_trips(csv_path: str | Path) -> pd.DataFrame:
         )
 
     return df
-
-
-def extract_many(csv_paths: list[str | Path]) -> pd.DataFrame:
-    """
-    Lee varios CSV y los une en un solo DataFrame.
-
-    Citi Bike parte los meses grandes en varios archivos dentro del mismo
-    ZIP (por ejemplo 202602-citibike-tripdata_1.csv y _2.csv, de maximo
-    un millon de filas cada uno). Cada archivo se valida por separado
-    con extract_trips antes de unirlos.
-    """
-    if not csv_paths:
-        raise ValueError("Se necesita al menos un archivo CSV.")
-
-    frames = [extract_trips(path) for path in csv_paths]
-    return pd.concat(frames, ignore_index=True)

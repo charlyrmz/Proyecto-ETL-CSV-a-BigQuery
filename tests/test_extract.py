@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from citibike_etl.extract import SchemaMismatchError, extract_many, extract_trips, parse_source_month
+from citibike_etl.extract import SchemaMismatchError, extract_trips, parse_source_month
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 SAMPLE_CSV = FIXTURES_DIR / "sample_trips.csv"
@@ -60,17 +60,6 @@ def test_extract_trips_conserva_ids_de_estacion_como_texto(tmp_path):
 
     assert df.loc[0, "start_station_id"] == "4404.10"
     assert df.loc[0, "end_station_id"] == "5379.10"
-
-
-def test_extract_many_une_varios_archivos():
-    df = extract_many([SAMPLE_CSV, SAMPLE_CSV])
-    assert len(df) == 18
-    assert list(df.index) == list(range(18))
-
-
-def test_extract_many_falla_sin_archivos():
-    with pytest.raises(ValueError):
-        extract_many([])
 
 
 # --- Mes de origen ----------------------------------------------------------

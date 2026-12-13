@@ -9,11 +9,14 @@ import pytest
 from citibike_etl.extract import extract_trips
 from citibike_etl.load import PARTITION_FIELD, TABLE_SCHEMA
 from citibike_etl.transform import (
+    SourceMonthMismatchError,
     TimestampParseError,
     add_quality_flags,
     add_trip_duration_minutes,
     check_parse_rate,
+    check_source_month,
     clean_trips,
+    count_unparseable,
     drop_duplicate_rides,
     drop_invalid_durations,
     drop_missing_timestamps,
@@ -258,15 +261,30 @@ def test_viaje_que_cruza_el_atraso_de_reloj_no_queda_negativo():
     assert df.loc[0, "trip_duration_minutes"] == 20
 
 
+def test_count_unparseable_cuenta_horas_ilegibles():
+    raw = _trips(("2026-02-01 08:00:00", "no-es-fecha"), ("2026-02-01 08:00:00", "2026-02-01 08:10:00"))
+    assert count_unparseable(raw, parse_datetimes(raw)) == 1
+
+
+def test_count_unparseable_no_cuenta_celdas_vacias(raw_df):
+    # R006 trae started_at vacio: es un dato faltante, no un formato raro.
+    assert count_unparseable(raw_df, parse_datetimes(raw_df)) == 0
+
+
 def test_check_parse_rate_falla_si_muchas_horas_no_se_leen():
+    with pytest.raises(TimestampParseError, match="2 horas de 1000"):
+        check_parse_rate(2, 1000)
+
+
+def test_check_parse_rate_acepta_hasta_el_umbral():
+    check_parse_rate(1, 1000)  # 0.1% exacto: no falla.
+    check_parse_rate(0, 0)  # sin filas no hay division entre cero.
+
+
+def test_clean_trips_aplica_el_umbral_de_horas():
     raw = _trips(("2026-02-01 08:00:00", "no-es-fecha"), ("2026-02-01 08:00:00", "2026-02-01 08:10:00"))
     with pytest.raises(TimestampParseError):
-        check_parse_rate(raw, parse_datetimes(raw))
-
-
-def test_check_parse_rate_no_cuenta_celdas_vacias(raw_df):
-    # R006 trae started_at vacio: es un dato faltante, no un formato raro.
-    assert check_parse_rate(raw_df, parse_datetimes(raw_df)) == 0
+        clean_trips(raw)
 
 
 def test_clean_trips_descarta_ride_id_nulos(raw_df):
@@ -299,3 +317,33 @@ def test_clean_trips_devuelve_las_columnas_del_esquema_de_bigquery(raw_df):
     df = clean_trips(raw_df)
     esperadas = [field.name for field in TABLE_SCHEMA if field.name != PARTITION_FIELD]
     assert sorted(df.columns) == sorted(esperadas)
+
+
+def _ended(*local_times):
+    """Viajes ya limpios: ended_at como hora de Nueva York convertida a UTC."""
+    ended = pd.to_datetime(pd.Series(local_times)).dt.tz_localize("America/New_York")
+    return pd.DataFrame({"ended_at": ended.dt.tz_convert("UTC")})
+
+
+def test_check_source_month_compara_en_hora_de_nueva_york():
+    # 23:30 del 28 de febrero en Nueva York ya es 1 de marzo en UTC: cuenta como febrero.
+    df = _ended("2026-02-01 00:10", "2026-02-28 23:30")
+    assert check_source_month(df, 202602) == 0
+
+
+def test_check_source_month_cuenta_los_viajes_fuera_del_mes():
+    df = _ended(*["2026-02-10 08:00"] * 1999, "2026-03-01 00:30")
+    assert check_source_month(df, 202602) == 1
+
+
+def test_check_source_month_acepta_hasta_el_umbral():
+    # 2 de 2,000 es 0.1% exacto: se avisa, pero no se detiene.
+    df = _ended(*["2026-02-10 08:00"] * 1998, "2026-03-01 00:30", "2026-01-31 23:00")
+    assert check_source_month(df, 202602) == 2
+
+
+def test_check_source_month_falla_si_el_archivo_es_de_otro_mes():
+    # Un archivo de marzo guardado con nombre de febrero.
+    df = _ended("2026-03-05 08:00", "2026-03-06 09:00")
+    with pytest.raises(SourceMonthMismatchError, match="202602"):
+        check_source_month(df, 202602)

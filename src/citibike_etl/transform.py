@@ -5,7 +5,8 @@ Reglas de limpieza aplicadas, en orden:
 
 1. Conversion de tipos: started_at y ended_at de texto a datetime,
    interpretados como hora de Nueva York y convertidos a UTC. Si una
-   proporcion anormal de horas no se puede leer, el pipeline se detiene.
+   proporcion anormal de horas del mes no se puede leer, el pipeline se
+   detiene.
 2. Eliminacion de filas con started_at o ended_at nulos (un viaje sin
    tiempo de inicio o fin no es analizable).
 3. Calculo de una columna nueva: trip_duration_minutes.
@@ -94,22 +95,67 @@ def parse_datetimes(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def check_parse_rate(raw: pd.DataFrame, parsed: pd.DataFrame) -> int:
+def count_unparseable(raw: pd.DataFrame, parsed: pd.DataFrame) -> int:
     """
     Cuenta las horas que venian escritas pero no se pudieron leer.
 
-    Las celdas vacias no cuentan: esas ya venian sin dato. Si la proporcion
-    supera MAX_UNPARSEABLE_FRACTION se lanza TimestampParseError.
+    Las celdas vacias no cuentan: esas ya venian sin dato.
     """
     unparseable = 0
     for column in ("started_at", "ended_at"):
         unparseable += int((raw[column].notna() & parsed[column].isna()).sum())
-    if len(raw) and unparseable / len(raw) > MAX_UNPARSEABLE_FRACTION:
+    return unparseable
+
+
+def check_parse_rate(unparseable: int, total_rows: int) -> None:
+    """
+    Lanza TimestampParseError si la proporcion de horas que no se pudieron
+    leer supera MAX_UNPARSEABLE_FRACTION.
+
+    Recibe conteos y no DataFrames para poder aplicarse al mes completo:
+    un mes viene partido en varios CSV y el umbral se mide sobre la suma.
+    Medido por archivo, un ultimo archivo chico con 5 horas ilegibles en
+    4,000 filas detendria un mes de 3 millones.
+    """
+    if total_rows and unparseable / total_rows > MAX_UNPARSEABLE_FRACTION:
         raise TimestampParseError(
-            f"{unparseable} horas de {len(raw)} filas no se pudieron interpretar. "
+            f"{unparseable} horas de {total_rows} filas no se pudieron interpretar. "
             "Probablemente cambio el formato de started_at / ended_at en el CSV."
         )
-    return unparseable
+
+
+class SourceMonthMismatchError(Exception):
+    """Se lanza cuando los viajes no terminan en el mes que dice el nombre del archivo."""
+
+
+# Proporcion maxima de viajes que pueden terminar fuera del mes del archivo.
+# Citi Bike asigna cada viaje al mes en que termino: en febrero y junio de
+# 2026 el 100% de ended_at cae en el mes del archivo.
+MAX_OUT_OF_MONTH_FRACTION = 0.001
+
+
+def check_source_month(df: pd.DataFrame, source_month: int) -> int:
+    """
+    Cuenta los viajes cuyo ended_at no cae en source_month (AAAAMM).
+
+    La particion de BigQuery se decide por el nombre del archivo. Si un
+    archivo trae los viajes de otro mes (por ejemplo, renombrado a mano),
+    la carga reemplazaria el mes equivocado sin ningun error. Si la
+    proporcion supera MAX_OUT_OF_MONTH_FRACTION se lanza
+    SourceMonthMismatchError.
+
+    Se compara en hora de Nueva York, no en UTC: un viaje que termina el
+    28 de febrero a las 23:30 en Nueva York es de febrero, aunque en UTC
+    ya sea 1 de marzo.
+    """
+    local = df["ended_at"].dt.tz_convert(SOURCE_TIMEZONE)
+    outside = int((local.dt.year * 100 + local.dt.month != source_month).sum())
+    if len(df) and outside / len(df) > MAX_OUT_OF_MONTH_FRACTION:
+        raise SourceMonthMismatchError(
+            f"{outside} de {len(df)} viajes no terminan en el mes {source_month}. "
+            "Revisa que el nombre del archivo corresponda a su contenido."
+        )
+    return outside
 
 
 STATION_ID_COLUMNS = ("start_station_id", "end_station_id")
@@ -165,7 +211,8 @@ def add_quality_flags(df: pd.DataFrame) -> pd.DataFrame:
 
 def drop_duplicate_rides(df: pd.DataFrame) -> pd.DataFrame:
     """Elimina filas con ride_id repetido, conservando la primera aparicion."""
-    return df.drop_duplicates(subset="ride_id", keep="first")
+    # ignore_index evita una copia extra del DataFrame al reiniciar el indice.
+    return df.drop_duplicates(subset="ride_id", keep="first", ignore_index=True)
 
 
 def drop_missing_ride_ids(df: pd.DataFrame) -> pd.DataFrame:
@@ -216,14 +263,38 @@ def clean_trips(df: pd.DataFrame) -> pd.DataFrame:
     """
     Aplica toda la cadena de limpieza sobre un DataFrame crudo de viajes.
 
-    Esta es la funcion que se usa en produccion; las funciones de arriba
-    existen para poder probarlas (y entenderlas) una por una.
+    Las funciones de arriba existen para poder probarlas (y entenderlas)
+    una por una. Para un mes partido en varios CSV, el pipeline usa
+    clean_file en cada archivo y aplica el umbral de horas al mes completo.
     """
     parsed = parse_datetimes(df)
-    unparseable = check_parse_rate(df, parsed)
+    # El umbral se revisa antes de las demas reglas: si cambio el formato,
+    # no tiene caso seguir limpiando.
+    check_parse_rate(_count_and_log_unparseable(df, parsed), len(df))
+    return _apply_rules(parsed)
+
+
+def clean_file(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """
+    Limpia un CSV y devuelve tambien cuantas horas no se pudieron leer.
+
+    No aplica el umbral de horas ilegibles: eso lo decide quien sepa el
+    total de filas del mes (ver check_parse_rate).
+    """
+    parsed = parse_datetimes(df)
+    unparseable = _count_and_log_unparseable(df, parsed)
+    return _apply_rules(parsed), unparseable
+
+
+def _count_and_log_unparseable(raw: pd.DataFrame, parsed: pd.DataFrame) -> int:
+    unparseable = count_unparseable(raw, parsed)
     if unparseable:
         logger.warning("Horas que no se pudieron interpretar: %s", unparseable)
+    return unparseable
 
+
+def _apply_rules(df: pd.DataFrame) -> pd.DataFrame:
+    """Aplica las reglas 2 a 9 sobre un DataFrame con las horas ya convertidas."""
     steps = [
         ("timestamps nulos", drop_missing_timestamps),
         (None, add_trip_duration_minutes),
@@ -234,7 +305,6 @@ def clean_trips(df: pd.DataFrame) -> pd.DataFrame:
         (None, normalize_station_fields),
         (None, add_quality_flags),
     ]
-    df = parsed
     for rule, step in steps:
         before = len(df)
         df = step(df)

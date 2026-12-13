@@ -33,7 +33,7 @@ src/citibike_etl/
 ├── extract.py     # lee los CSV, valida columnas y obtiene el mes del nombre del archivo
 ├── transform.py   # limpieza de datos con pandas
 ├── load.py        # carga el mes limpio a su partición en BigQuery
-└── pipeline.py    # une las tres etapas; punto de entrada por línea de comandos
+└── pipeline.py    # limpia archivo por archivo, valida el mes y carga; punto de entrada
 ```
 
 ## Fuente de datos
@@ -69,12 +69,15 @@ datos incorrectos en silencio.
 
 ### Reglas de limpieza
 
-En `transform.py`, en este orden:
+En `transform.py`, en este orden, aplicadas a cada CSV del mes por
+separado (ver "Memoria"):
 
 1. Conversión de `started_at` y `ended_at` a datetime, interpretados como
    hora de Nueva York y convertidos a UTC (ver "Zona horaria"). Si más del
-   0.1% de las horas no se pueden leer, el pipeline se detiene: lo más
-   probable es un cambio de formato, y es mejor parar que perder filas.
+   0.1% de las horas del mes no se pueden leer, el pipeline se detiene: lo
+   más probable es un cambio de formato, y es mejor parar que perder filas.
+   El umbral se mide sobre el mes completo, no por archivo: si no, un último
+   CSV chico con unas cuantas horas ilegibles detendría todo el mes.
 2. Eliminación de filas con timestamps faltantes.
 3. Cálculo de la columna `trip_duration_minutes`.
 4. Eliminación de viajes con duración menor o igual a cero (error de
@@ -88,7 +91,39 @@ En `transform.py`, en este orden:
 9. Columnas de calidad `exceeds_24h` y `missing_end_location`, que marcan
    viajes dudosos sin borrarlos (ver "Calidad de datos").
 
-El log registra cuántas filas descarta cada regla.
+Al unir los CSV del mes se vuelven a quitar los `ride_id` duplicados, por si
+un viaje viniera en dos archivos. El log registra cuántas filas descarta cada regla.
+
+### Memoria: un archivo a la vez
+
+Un mes de verano es cuatro veces más grande que febrero: junio de 2026
+trae 5,384,468 viajes en seis CSV. Leer el mes completo y limpiarlo después
+obliga a tener todo el mes en crudo en memoria al mismo tiempo. Medí cuatro
+variantes con junio, sin subir a BigQuery pero incluyendo la conversión a
+Parquet que hace la carga (pico de memoria comprometida del proceso):
+
+| Variante | Pico de memoria | Tiempo |
+|---|---|---|
+| Todo el mes junto (antes) | 5.04 GB | 65 s |
+| Todo el mes junto, texto como `string[pyarrow]` | 5.04 GB | 40 s |
+| Archivo por archivo, texto como `string[pyarrow]` | 3.95 GB | 34 s |
+| **Archivo por archivo (elegida)** | **3.61 GB** | 49 s |
+
+Se eligió leer y limpiar cada CSV por separado y unir solo los resultados
+limpios: lo crudo nunca pasa de un archivo, que Citi Bike corta en un millón
+de filas. El pico baja de 5.0 a 3.6 GB; el pipeline final, medido aparte,
+queda en 3.4 GB. Produce exactamente el mismo resultado que antes
+(comparado con una huella del DataFrame en febrero y junio).
+
+Los tiempos solo sirven para comparar variantes de una misma corrida:
+dependen de la carga de la máquina, y en otra sesión el mismo código tardó
+el doble. La memoria sí se repite entre corridas.
+
+El texto con pyarrow parecía la opción obvia: reduce a menos de la mitad el
+DataFrame ya limpio (2.5 → 1.0 GB). Pero no bajó el pico, que lo marcan
+los pasos intermedios: en la medición por etapas, solo deduplicar el mes
+con texto pyarrow sumó 0.9 GB. Se descartó por ahora; vale la pena volver a
+medirlo con pandas 3, que usa por defecto un tipo de texto respaldado por pyarrow.
 
 ### IDs de estación
 
@@ -181,7 +216,13 @@ corrida reemplaza solo la partición de su mes (`trips$202602` con
 Como la carga reemplaza el mes completo, el pipeline se detiene antes de
 leer datos si los archivos son de meses distintos, están repetidos, son de
 Jersey City (`JC-`), o si en la carpeta hay otro CSV del mismo mes que no
-se incluyó. También se niega a cargar un mes con cero filas, y envía
+se incluyó. Después de limpiar, comprueba que el contenido corresponda al
+nombre: Citi Bike asigna cada viaje al mes en que terminó (en febrero y
+junio de 2026, el 100% de `ended_at` cae en el mes del archivo), así que si
+más del 0.1% de los viajes termina fuera de ese mes, en hora de Nueva York,
+el pipeline se detiene antes de cargar. Sin esta revisión, un archivo
+renombrado por error reemplazaría el mes equivocado. También se niega a
+cargar un mes con cero filas, y envía
 exactamente las columnas del esquema definido en `load.py`: una columna
 nueva en el CSV no se agrega sola a la tabla.
 
@@ -295,7 +336,12 @@ el pipeline contra datos reales y cuestionar los resultados:
 - **Revisión independiente:** una revisión con un agente separado encontró
   dos casos en que se perdían viajes sin aviso (horas con formatos
   mezclados y el cambio de horario de noviembre). Se corrigieron y quedaron
-  cubiertos por pruebas.
+  cubiertos por pruebas. Una segunda revisión notó que, al procesar el mes
+  archivo por archivo, el umbral de horas ilegibles había pasado a medirse
+  por archivo; volvió a medirse sobre el mes.
+- **Medir antes de optimizar:** para un mes de verano, la optimización que
+  parecía obvia (texto con pyarrow) no bajó el pico de memoria; procesar
+  archivo por archivo sí, de 5.0 a 3.6 GB.
 
 Cada una de estas decisiones está documentada en este README, en el código
 y cubierta por pruebas.
