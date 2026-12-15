@@ -23,6 +23,11 @@ dev = [
     "pytest>=9.0.3,<10",
     "pip-audit>=2.7,<3",
 ]
+# Solo para regenerar la infografia (python -m citibike_etl.infografia);
+# el pipeline no lo necesita.
+viz = [
+    "matplotlib>=3.9,<4",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

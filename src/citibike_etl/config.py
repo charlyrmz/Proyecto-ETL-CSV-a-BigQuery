@@ -9,6 +9,7 @@ que ningun otro modulo tenga rutas absolutas escritas a mano.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,6 +46,10 @@ EXPECTED_RAW_COLUMNS = [
 SOURCE_TIMEZONE = "America/New_York"
 
 VALID_RIDEABLE_TYPES ={"classic_bike", "electric_bike", "docked_bike"}
+
+# Caracteres validos en IDs de proyecto, dataset y tabla de BigQuery (':'
+# aparece en proyectos con dominio, como "empresa.com:proyecto").
+_ID_VALIDO = re.compile(r"[A-Za-z0-9_.:-]+")
 VALID_MEMBER_TYPES = {"member", "casual"}
 
 
@@ -59,6 +64,18 @@ class BigQueryConfig:
     # los datasets publicos de Citi Bike. No se puede cambiar despues de
     # crear el dataset, por eso conviene fijarla explicitamente.
     location: str = "US"
+
+    def __post_init__(self) -> None:
+        # Los IDs se escriben dentro de SQL entre backticks (infografia.py):
+        # un valor con un backtick, espacio o punto y coma podria inyectar
+        # SQL. Solo se aceptan los caracteres que usan los IDs reales.
+        for campo in ("project_id", "dataset_id", "table_id"):
+            valor = getattr(self, campo)
+            if not _ID_VALIDO.fullmatch(valor):
+                raise ValueError(
+                    f"{campo} invalido: {valor!r}. Solo se permiten letras, numeros, "
+                    f"'_', '-', '.' y ':'."
+                )
 
     @property
     def full_dataset_id(self) -> str:

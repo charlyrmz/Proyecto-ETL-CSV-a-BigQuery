@@ -34,3 +34,22 @@ def test_from_env_fails_without_project(monkeypatch):
 
     with pytest.raises(EnvironmentError, match="GCP_PROJECT_ID"):
         BigQueryConfig.from_env()
+
+
+@pytest.mark.parametrize("campo, valor", [
+    ("project_id", "proyecto`; DROP TABLE x; --"),
+    ("dataset_id", "citi bike"),
+    ("table_id", ""),
+])
+def test_rechaza_ids_que_podrian_inyectar_sql(campo, valor):
+    valores = {"project_id": "mi-proyecto", "dataset_id": "citibike", "table_id": "trips"}
+    valores[campo] = valor
+
+    with pytest.raises(ValueError, match=campo):
+        BigQueryConfig(**valores)
+
+
+def test_acepta_proyecto_con_dominio():
+    config = BigQueryConfig(project_id="empresa.com:proyecto-1", dataset_id="d_1", table_id="t")
+
+    assert config.full_table_id == "empresa.com:proyecto-1.d_1.t"

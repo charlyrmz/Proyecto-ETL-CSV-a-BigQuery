@@ -9,13 +9,13 @@ Es parte de mi portafolio de ingeniería de datos. El objetivo no es solo
 que el código funcione, sino documentar las decisiones de diseño detrás de
 cada etapa, verificadas con datos reales.
 
-**Stack:** Python · pandas · google-cloud-bigquery · BigQuery · pytest · GitHub Actions
+**Stack:** Python · pandas · google-cloud-bigquery · BigQuery · matplotlib · pytest · GitHub Actions
 
 <p align="center">
-  <img src="docs/img/infografia_linkedin.png" alt="Viajes de Citi Bike por hora del día en febrero 2026: pico de 116,188 viajes a las 17:00 y de 82,916 a las 08:00; 1.2 millones de viajes procesados" width="600">
+  <img src="docs/img/infografia_linkedin.png" alt="Promedio de viajes de Citi Bike por día a cada hora, junio–noviembre 2026: de lunes a viernes hay dos picos, 12,423 viajes a las 08:00 y 16,272 a las 17:00; en fin de semana un solo pico de 11,370 a las 14:00. 29.4 millones de viajes procesados, 73% en bici eléctrica, duración mediana de 9 minutos y 2,515 estaciones" width="600">
 </p>
 
-<p align="center"><em>Resultado de la primera carga real: febrero 2026, consultado en BigQuery.</em></p>
+<p align="center"><em>Los seis meses del backfill (junio a noviembre de 2026), consultados en BigQuery. La imagen se genera con <code>python -m citibike_etl.infografia</code>.</em></p>
 
 ## Arquitectura
 
@@ -34,7 +34,8 @@ src/citibike_etl/
 ├── extract.py     # lee los CSV, valida columnas y obtiene el mes del nombre del archivo
 ├── transform.py   # limpieza de datos con pandas
 ├── load.py        # carga el mes limpio a su partición en BigQuery
-└── pipeline.py    # limpia archivo por archivo, valida el mes y carga; punto de entrada
+├── pipeline.py    # limpia archivo por archivo, valida el mes y carga; punto de entrada
+└── infografia.py  # consulta BigQuery y dibuja la imagen del README (extra opcional [viz])
 ```
 
 ## Fuente de datos
@@ -379,7 +380,8 @@ pip install -e ".[dev]"
 ```
 
 Las dependencias están declaradas en `pyproject.toml`; el extra `[dev]`
-agrega pytest y pip-audit.
+agrega pytest y pip-audit, y el extra `[viz]` agrega matplotlib, que solo
+hace falta para regenerar la infografía (`pip install -e ".[dev,viz]"`).
 
 ### 2. Configuración de Google Cloud
 
@@ -428,7 +430,23 @@ done
 Los meses van en serie y no en paralelo porque cada uno usa hasta ~3.6 GB
 de RAM (ver "Memoria: un archivo a la vez").
 
-### 5. Correr las pruebas
+### 5. Regenerar la infografía
+
+Con la tabla ya cargada, consulta BigQuery (1.6 GiB procesados para los
+seis meses, medidos con un *dry run*; dentro de la cuota gratuita) y
+reescribe `docs/img/infografia_linkedin.png`:
+
+```bash
+python -m citibike_etl.infografia
+```
+
+Antes de dibujar comprueba que la tabla tenga todos los meses entre el
+primero y el último: con un hueco, el promedio por día saldría bajo sin
+ningún error. Al terminar imprime el texto alternativo de la imagen con
+las cifras nuevas; pégalo en el `alt` de la imagen al inicio de este README
+para que no se quede con datos viejos.
+
+### 6. Correr las pruebas
 
 ```bash
 pytest -v
@@ -437,8 +455,8 @@ pytest -v
 Las pruebas usan un CSV pequeño e inventado (`tests/fixtures/sample_trips.csv`)
 y casos construidos a mano para cada regla de limpieza. La descarga se
 prueba con un servidor simulado y ZIP pequeños creados en cada prueba, y la
-carga con un cliente de BigQuery simulado: no se descarga el dataset real ni
-se conecta a Google Cloud.
+carga y la infografía con un cliente de BigQuery simulado: no se descarga el
+dataset real ni se conecta a Google Cloud.
 
 ## Integración continua
 
@@ -496,6 +514,9 @@ el pipeline contra datos reales y cuestionar los resultados:
   cubiertos por pruebas. Una segunda revisión notó que, al procesar el mes
   archivo por archivo, el umbral de horas ilegibles había pasado a medirse
   por archivo; volvió a medirse sobre el mes.
+- **Una imagen que se pueda repetir:** el script de la primera infografía
+  vivía fuera del repo y se perdió, y la imagen quedó con datos viejos.
+  Ahora es un módulo versionado y probado que la regenera desde BigQuery.
 - **Medir antes de optimizar:** para un mes de verano, la optimización que
   parecía obvia (texto con pyarrow) no bajó el pico de memoria; procesar
   archivo por archivo sí, de 5.0 a 3.6 GB.
