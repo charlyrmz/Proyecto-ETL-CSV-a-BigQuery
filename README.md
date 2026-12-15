@@ -175,7 +175,7 @@ abril y octubre cada parte trae su encabezado y termina en una fila completa.
 
 ### El cambio de mes depende del formato
 
-Medí en qué mes empieza y termina cada viaje (hora de Nueva York) en cinco
+Medí en qué mes empieza y termina cada viaje (hora de Nueva York) en ocho
 meses reales:
 
 | Archivo | Formato | Viajes | Empiezan en el mes | Terminan en el mes |
@@ -183,8 +183,11 @@ meses reales:
 | 202602 | `_N` | 1,219,444 | 99.986% | **100%** |
 | 202604 | `-partN` | 3,860,371 | **100%** | 99.987% |
 | 202606 | `_N` | 5,384,468 | 99.988% | **100%** |
+| 202607 | `_N` | 4,993,137 | 99.983% | **100%** |
+| 202608 | `_N` | 5,246,236 | 99.972% | **100%** |
 | 202609 | `_N` | 4,982,855 | 99.989% | **100%** |
 | 202610 | `-partN` | 5,088,365 | **100%** | 99.971% |
+| 202611 | `-partN` | 3,729,718 | **100%** | 99.993% |
 
 Cada formato asigna los viajes con una regla distinta, y eso afecta a los
 que cruzan la medianoche del último día del mes cuando el formato cambia:
@@ -299,7 +302,7 @@ se incluyó. Después de limpiar, comprueba que el contenido corresponda al
 nombre: si más del 0.1% de los viajes ni empieza ni termina en ese mes, en
 hora de Nueva York, el pipeline se detiene antes de cargar. Se acepta que
 empiece o termine porque cada formato usa una regla distinta (ver "El
-cambio de mes depende del formato"); en los cinco meses medidos no hay
+cambio de mes depende del formato"); en los ocho meses medidos no hay
 ningún viaje fuera. Sin esta revisión, un archivo renombrado por error
 reemplazaría el mes equivocado. También se niega a
 cargar un mes con cero filas, y envía
@@ -312,6 +315,56 @@ El proyecto usa el sandbox gratuito de BigQuery, donde cada tabla expira a
 los 60 días de creada. Es una decisión consciente: el pipeline es
 reproducible, así que la tabla se regenera con un comando cuando se va a
 mostrar, sin pagar por mantenerla viva.
+
+### Backfill: seis meses en el sandbox
+
+Para probar la carga a escala cargué de 202606 a 202611 (29.4 millones de
+viajes). Elegí estos meses porque:
+
+- **Caben con holgura.** El sandbox da 10 GiB de almacenamiento y los seis
+  meses ocupan 4.65 GiB (46.5%), a 169.6 bytes por fila.
+- **Son los más recientes y consecutivos**, hasta el último mes publicado.
+- **Traen los dos formatos con un solo cambio entre ellos** (septiembre →
+  octubre), que pierde algunos viajes pero no duplica ninguno. Abril → mayo
+  probablemente los duplicaría (ver "El cambio de mes depende del formato").
+
+| Partición | Formato | Viajes | Tamaño en BigQuery | Más de 24 h | Sin estación final |
+|---|---|---|---|---|---|
+| 202606 | `_N` | 5,384,468 | 908 MB | 1,229 | 14,190 |
+| 202607 | `_N` | 4,993,137 | 842 MB | 1,129 | 15,162 |
+| 202608 | `_N` | 5,246,236 | 886 MB | 1,263 | 14,733 |
+| 202609 | `_N` | 4,982,855 | 841 MB | 1,070 | 14,554 |
+| 202610 | `-partN` | 5,088,365 | 873 MB | 966 | 14,292 |
+| 202611 | `-partN` | 3,729,718 | 639 MB | 824 | 12,264 |
+| **Total** | | **29,424,779** | **4.99 GB** | | |
+
+Cómo verifiqué la carga:
+
+- Las filas de cada partición en BigQuery (`INFORMATION_SCHEMA.PARTITIONS`)
+  son las mismas que el log reporta como limpias, mes por mes. En los seis
+  meses no se descartó ninguna fila ni hubo horas ilegibles.
+- Ningún `ride_id` se repite en toda la tabla, ni dentro de un mes ni entre
+  particiones:
+
+```sql
+SELECT COUNT(*) AS ride_id_repetidos  -- 0
+FROM (
+  SELECT ride_id
+  FROM citibike.trips
+  GROUP BY ride_id
+  HAVING COUNT(*) > 1
+)
+```
+
+- Antes de cargar borré la tabla anterior (solo tenía febrero), porque
+  recargar particiones no reinicia el reloj del sandbox. La tabla nueva se
+  creó el 2026-12-13 y expira el 2027-02-11.
+
+Con los ZIP ya descargados, los seis meses tardaron 13.7 minutos en mi
+equipo, entre 1.5 y 3 minutos por mes. Se cargaron corriendo `--month`
+seis veces en serie (ver "Cómo correrlo"). No agregué una opción
+`--months` porque el backfill orquestado lo hará Airflow llamando a la
+misma función mes por mes: serían dos implementaciones de lo mismo.
 
 ## Cómo correrlo
 
@@ -360,7 +413,22 @@ original (de ahí se obtiene el mes):
 python -m citibike_etl.pipeline data/raw/202602-citibike-tripdata_1.csv data/raw/202602-citibike-tripdata_2.csv
 ```
 
-### 4. Correr las pruebas
+### 4. Backfill de varios meses
+
+Corre `--month` una vez por mes, en serie, y se detiene en el primer
+error. Cada carga es idempotente, así que repetir un mes solo reemplaza su
+partición:
+
+```bash
+for mes in 202606 202607 202608 202609 202610 202611; do
+  python -m citibike_etl.pipeline --month "$mes" || break
+done
+```
+
+Los meses van en serie y no en paralelo porque cada uno usa hasta ~3.6 GB
+de RAM (ver "Memoria: un archivo a la vez").
+
+### 5. Correr las pruebas
 
 ```bash
 pytest -v
@@ -385,9 +453,9 @@ Dependabot propone cada semana actualizaciones de dependencias y de acciones.
 
 ## Próximos pasos
 
-- Backfill de varios meses históricos para probar la carga a escala.
 - Orquestación con Apache Airflow (programación, reintentos, monitoreo),
-  demostrada con ese backfill.
+  demostrada repitiendo el backfill de 202606 a 202611: una segunda corrida
+  debe dejar la tabla igual.
 - Soporte para los ZIP anuales de antes de 2024, que tienen otra estructura.
 - Guardar el ETag de cada ZIP para detectar si Citi Bike vuelve a publicar
   un mes con el mismo tamaño (hoy solo se compara el tamaño).
