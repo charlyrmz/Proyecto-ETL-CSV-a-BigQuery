@@ -100,6 +100,49 @@ def ensure_table(client: bigquery.Client, config: BigQueryConfig) -> None:
         )
 
 
+def resumen_particion(client: bigquery.Client, config: BigQueryConfig, month: int) -> dict | None:
+    """
+    Huella de la particion de un mes en la tabla de viajes.
+
+    Devuelve {"filas", "bytes", "modificada"} o None si la particion no
+    existe. Lee INFORMATION_SCHEMA.PARTITIONS, donde partition_id es el
+    texto "AAAAMM" (particion por rango de enteros sobre source_month).
+
+    No importa download._check_month: esa funcion rechaza meses anteriores
+    a 2024, regla de la descarga y no de la carga.
+    """
+    if isinstance(month, bool) or not isinstance(month, int):
+        raise ValueError(f"Mes no valido: {month!r}. Se espera un entero AAAAMM, por ejemplo 202606.")
+    year, month_number = divmod(month, 100)
+    if not (1000 <= year <= 9999 and 1 <= month_number <= 12):
+        raise ValueError(f"Mes no valido: {month}. Se espera un entero AAAAMM, por ejemplo 202606.")
+
+    # Un identificador no puede ser parametro de consulta. project_id y
+    # dataset_id son seguros aqui porque BigQueryConfig ya los valida contra
+    # una expresion regular estricta; los valores (tabla y particion) si van
+    # como parametros, nunca formateados en el texto.
+    sql = f"""
+        SELECT total_rows, total_logical_bytes, last_modified_time
+        FROM `{config.project_id}.{config.dataset_id}.INFORMATION_SCHEMA.PARTITIONS`
+        WHERE table_name = @tabla AND partition_id = @particion
+    """
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("tabla", "STRING", config.table_id),
+            bigquery.ScalarQueryParameter("particion", "STRING", str(month)),
+        ]
+    )
+    rows = list(client.query(sql, job_config=job_config, location=config.location).result())
+    if not rows:
+        return None
+    row = rows[0]
+    return {
+        "filas": int(row["total_rows"]),
+        "bytes": int(row["total_logical_bytes"]),
+        "modificada": row["last_modified_time"],
+    }
+
+
 def load_to_bigquery(
     df: pd.DataFrame,
     config: BigQueryConfig,

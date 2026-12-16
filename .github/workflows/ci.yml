@@ -19,10 +19,10 @@ jobs:
 
     steps:
       - name: Clonar el repositorio
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configurar Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
@@ -39,3 +39,21 @@ jobs:
 
       - name: Correr pruebas con pytest
         run: pytest -v
+
+  dag:
+    # Construye la misma imagen de Airflow que se usa en local y corre las
+    # pruebas del DAG dentro de ella: si el Dockerfile deja de construirse
+    # (por ejemplo, un choque de versiones) o el DAG no carga, el CI falla.
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clonar el repositorio
+        uses: actions/checkout@v7
+
+      - name: Construir la imagen de Airflow
+        run: docker build -f airflow/Dockerfile -t citibike-airflow:ci .
+
+      - name: Correr las pruebas del DAG dentro de la imagen
+        run: |
+          docker run --rm -v "$PWD/airflow:/proyecto:ro" --entrypoint bash citibike-airflow:ci -c \
+            'pip install -q --disable-pip-version-check "pytest>=9.0.3,<10" && cd /tmp && python -m pytest -v -p no:cacheprovider /proyecto/tests'

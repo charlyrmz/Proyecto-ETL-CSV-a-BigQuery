@@ -3,7 +3,7 @@
 import io
 import zipfile
 from collections import namedtuple
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -12,6 +12,7 @@ from citibike_etl.download import (
     DownloadError,
     ZipContentError,
     download_month,
+    esta_publicado,
     extract_month,
     month_url,
 )
@@ -158,6 +159,49 @@ def test_otros_errores_http_se_propagan(tmp_path, server):
 
     with pytest.raises(HTTPError):
         download_month(202606, raw_dir=tmp_path)
+
+
+# --- Publicacion del mes ----------------------------------------------------
+
+
+def test_esta_publicado_hace_solo_un_head(server):
+    assert esta_publicado(202606) is True
+    assert server["requests"] == [("HEAD", month_url(202606))]
+
+
+def test_mes_no_publicado_devuelve_false(server):
+    server["http_error"] = 404
+
+    assert esta_publicado(202612) is False
+
+
+@pytest.mark.parametrize("code", [403, 500])
+def test_esta_publicado_propaga_otros_errores_http(server, code):
+    # Un S3 roto no debe confundirse con "aun no publicado".
+    server["http_error"] = code
+
+    with pytest.raises(HTTPError) as error:
+        esta_publicado(202606)
+
+    assert error.value.code == code
+
+
+def test_esta_publicado_propaga_errores_de_red(monkeypatch):
+    def sin_red(request, timeout):
+        raise URLError("sin red")
+
+    monkeypatch.setattr(download, "urlopen", sin_red)
+
+    with pytest.raises(URLError):
+        esta_publicado(202606)
+
+
+@pytest.mark.parametrize("month", [202313, 202312])
+def test_esta_publicado_valida_el_mes_antes_de_pedir(server, month):
+    with pytest.raises(ValueError):
+        esta_publicado(month)
+
+    assert server["requests"] == []
 
 
 # --- Extraccion -------------------------------------------------------------

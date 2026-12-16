@@ -30,10 +30,10 @@ sin necesitar una conexión real a Google Cloud.
 ```
 src/citibike_etl/
 ├── config.py      # rutas, esquema esperado, configuración de BigQuery
-├── download.py    # descarga el ZIP del mes y extrae sus CSV, validados contra la lista del ZIP
+├── download.py    # revisa si el mes ya se publicó, descarga el ZIP y extrae sus CSV, validados contra la lista del ZIP
 ├── extract.py     # lee los CSV, valida columnas y obtiene el mes del nombre del archivo
 ├── transform.py   # limpieza de datos con pandas
-├── load.py        # carga el mes limpio a su partición en BigQuery
+├── load.py        # carga el mes limpio a su partición en BigQuery y lee la huella de una partición
 ├── pipeline.py    # limpia archivo por archivo, valida el mes y carga; punto de entrada
 └── infografia.py  # consulta BigQuery y dibuja la imagen del README (extra opcional [viz])
 ```
@@ -465,7 +465,10 @@ Cada push y pull request a `main` corre en GitHub Actions
 
 - la suite de pruebas en Python 3.10, 3.11, 3.12 y 3.13;
 - una auditoría de dependencias con `pip-audit`, que falla si alguna tiene
-  una vulnerabilidad conocida.
+  una vulnerabilidad conocida;
+- un job aparte que construye la imagen de Airflow (`airflow/Dockerfile`) y
+  corre dentro de ella las pruebas del DAG (`airflow/tests/`): falla si la
+  imagen deja de construirse o si el DAG no carga.
 
 Dependabot propone cada semana actualizaciones de dependencias y de acciones.
 

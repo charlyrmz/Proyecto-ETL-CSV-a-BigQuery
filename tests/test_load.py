@@ -1,5 +1,6 @@
 """Pruebas de citibike_etl.load con un cliente de BigQuery simulado."""
 
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -7,7 +8,13 @@ import pytest
 from google.cloud import bigquery
 
 from citibike_etl.config import BigQueryConfig
-from citibike_etl.load import PARTITION_FIELD, TABLE_SCHEMA, ensure_table, load_to_bigquery
+from citibike_etl.load import (
+    PARTITION_FIELD,
+    TABLE_SCHEMA,
+    ensure_table,
+    load_to_bigquery,
+    resumen_particion,
+)
 
 CONFIG = BigQueryConfig(project_id="proyecto", dataset_id="citibike", table_id="trips")
 SCHEMA_COLUMNS = [field.name for field in TABLE_SCHEMA if field.name != PARTITION_FIELD]
@@ -124,3 +131,44 @@ def test_tabla_existente_con_otra_particion_falla():
 
     with pytest.raises(RuntimeError, match="source_month"):
         ensure_table(fake, CONFIG)
+
+
+# --- Resumen de una particion -----------------------------------------------
+
+
+def test_resumen_particion_devuelve_la_huella_del_mes(client):
+    modificada = datetime(2026, 12, 1, 10, 30, tzinfo=timezone.utc)
+    fila = {"total_rows": 1234, "total_logical_bytes": 56789, "last_modified_time": modificada}
+    client.query.return_value.result.return_value = iter([fila])
+
+    resumen = resumen_particion(client, CONFIG, 202606)
+
+    assert resumen == {"filas": 1234, "bytes": 56789, "modificada": modificada}
+
+
+def test_resumen_particion_inexistente_devuelve_none(client):
+    client.query.return_value.result.return_value = iter([])
+
+    assert resumen_particion(client, CONFIG, 202606) is None
+
+
+def test_resumen_particion_usa_parametros_y_la_region(client):
+    client.query.return_value.result.return_value = iter([])
+
+    resumen_particion(client, CONFIG, 202606)
+
+    sql = client.query.call_args.args[0]
+    kwargs = client.query.call_args.kwargs
+    parametros = {p.name: (p.type_, p.value) for p in kwargs["job_config"].query_parameters}
+    assert parametros == {"tabla": ("STRING", "trips"), "particion": ("STRING", "202606")}
+    assert "202606" not in sql
+    assert "proyecto.citibike.INFORMATION_SCHEMA.PARTITIONS" in sql
+    assert kwargs["location"] == CONFIG.location
+
+
+@pytest.mark.parametrize("month", [202613, 20260, "202606"])
+def test_resumen_particion_rechaza_meses_no_validos_sin_tocar_bigquery(client, month):
+    with pytest.raises(ValueError, match="AAAAMM"):
+        resumen_particion(client, CONFIG, month)
+
+    client.query.assert_not_called()

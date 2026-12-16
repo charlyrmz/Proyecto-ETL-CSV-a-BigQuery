@@ -87,6 +87,30 @@ def _remote_size(url: str) -> int:
     return int(length)
 
 
+def esta_publicado(month: int) -> bool:
+    """
+    Indica si Citi Bike ya publico el ZIP de un mes (entero AAAAMM).
+
+    Lo usa un sensor de Airflow para esperar la publicacion. Solo un 404
+    significa "todavia no esta publicado" y devuelve False. Cualquier otro
+    fallo (HTTPError 403 o 500, URLError, TimeoutError) se propaga sin
+    cambios: un S3 o una red rotos deben fallar a la vista y que Airflow
+    los reintente, no confundirse con "aun no publicado"; si no, el sensor
+    esperaria semanas en silencio.
+
+    El mes se valida antes de cualquier peticion (ValueError si no es valido).
+    """
+    url = month_url(month)
+    try:
+        with urlopen(Request(url, method="HEAD"), timeout=TIMEOUT_SECONDS):
+            return True
+    except HTTPError as error:
+        if error.code == 404:
+            logger.info("El mes %s todavia no esta publicado en el bucket", month)
+            return False
+        raise
+
+
 def download_month(month: int, raw_dir: Path = RAW_DATA_DIR) -> Path:
     """
     Descarga el ZIP de un mes a raw_dir/AAAAMM/ y devuelve su ruta.
