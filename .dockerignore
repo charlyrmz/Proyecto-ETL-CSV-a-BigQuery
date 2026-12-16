@@ -1,0 +1,12 @@
+# Lista blanca: al construir la imagen de Airflow (contexto = raiz del
+# repo) solo entra lo necesario para instalar el paquete. Asi ni .env,
+# ni llaves JSON, ni los ~4 GB de data/ pueden terminar en la imagen,
+# aunque se agreguen archivos nuevos al repo.
+*
+!pyproject.toml
+!README.md
+!src/
+
+# Basura de compilacion local dentro de src/
+**/__pycache__
+**/*.egg-info

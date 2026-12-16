@@ -23,6 +23,12 @@ data/processed/*
 *.json
 !package.json
 
+# Airflow (airflow/.env ya lo cubre la regla .env de arriba): logs y
+# config generados al correr, incluido el archivo con la contrasena
+# autogenerada del usuario admin.
+airflow/logs/
+airflow/config/
+
 # Jupyter
 .ipynb_checkpoints/
 

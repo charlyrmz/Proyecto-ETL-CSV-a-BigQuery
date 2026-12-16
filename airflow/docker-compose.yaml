@@ -1,0 +1,158 @@
+# Airflow 3.3.2 reducido a LocalExecutor para el pipeline de Citi Bike.
+#
+# Basado en el docker-compose oficial de Airflow 3.3.2 (CeleryExecutor),
+# sin redis, worker ni triggerer: con LocalExecutor las tareas corren
+# como subprocesos del scheduler, y el DAG no usa tareas diferibles.
+#
+# Uso (desde la raiz del repo, con airflow/.env creado a partir de
+# airflow/.env.example):
+#   docker compose -f airflow/docker-compose.yaml up -d --build
+#   docker compose -f airflow/docker-compose.yaml down
+#
+# Compose lee airflow/.env solo para sustituir las variables ${...} de
+# este archivo; a cada contenedor se le pasan solo las que necesita.
+
+name: citibike-airflow
+
+x-airflow-common:
+  &airflow-common
+  build:
+    context: ..
+    dockerfile: airflow/Dockerfile
+  image: citibike-airflow:3.3.2
+  environment:
+    &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    # En Linux el LocalExecutor arranca de golpe tantos procesos como
+    # indique parallelism (32 por defecto). El DAG es lineal y corre un
+    # mes a la vez: 2 procesos bastan y no gastan RAM en reposo.
+    AIRFLOW__CORE__PARALLELISM: "2"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${POSTGRES_PASSWORD:?Falta POSTGRES_PASSWORD en airflow/.env}@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${FERNET_KEY:?Falta FERNET_KEY en airflow/.env}
+    # Sin valor por defecto: el compose oficial cae en "airflow_jwt_secret"
+    # si la variable falta; aqui falla en lugar de usar un secreto conocido.
+    AIRFLOW__API_AUTH__JWT_SECRET: ${JWT_SECRET:?Falta JWT_SECRET en airflow/.env}
+    AIRFLOW__API_AUTH__JWT_ISSUER: airflow
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    # Gestor de usuarios por defecto de Airflow 3 (la imagen slim no trae
+    # el proveedor FAB). La contrasena se genera sola y se guarda en
+    # airflow/config/ (ignorada por git).
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/config/simple_auth_manager_passwords.json.generated
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./config:/opt/airflow/config
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+  # Sin "restart: always" (a diferencia del oficial): en una laptop no
+  # queremos que Airflow se levante solo cada vez que arranca Docker
+  # Desktop y ocupe RAM sin que se este usando.
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Falta POSTGRES_PASSWORD en airflow/.env}
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+    # Sin "ports": la base solo es accesible dentro de la red del compose.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -v -p /opt/airflow/{logs,dags,config}
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/{logs,dags,config}
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-common-env
+      # El entrypoint de la imagen migra la base antes del comando.
+      _AIRFLOW_DB_MIGRATE: "true"
+    user: "0:0"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      # Solo en la propia maquina; el oficial usa "8080:8080", que abre el
+      # puerto en todas las interfaces de red.
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    # Con LocalExecutor las tareas corren aqui: es el UNICO servicio que
+    # recibe la llave de GCP y los datos. Si un mes se pasa de memoria,
+    # Docker mata el contenedor con un error visible en vez de congelar
+    # WSL (un mes de verano pide ~3.6 GB; se ajusta tras medir).
+    mem_limit: 5g
+    environment:
+      <<: *airflow-common-env
+      GOOGLE_APPLICATION_CREDENTIALS: /opt/airflow/secrets/gcp-key.json
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:?Falta GCP_PROJECT_ID en airflow/.env}
+      BQ_DATASET_ID: ${BQ_DATASET_ID:-citibike}
+      BQ_TABLE_ID: ${BQ_TABLE_ID:-trips}
+      BQ_LOCATION: ${BQ_LOCATION:-US}
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./config:/opt/airflow/config
+      # ZIP y CSV ya descargados: download_month los salta si el tamano
+      # coincide con el del servidor.
+      - ../data/raw:/opt/airflow/data/raw
+      # La llave vive fuera del repo; se monta solo lectura y nunca se
+      # copia a la imagen.
+      - ${GCP_KEY_PATH:?Falta GCP_KEY_PATH en airflow/.env}:/opt/airflow/secrets/gcp-key.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  postgres-db-volume:
