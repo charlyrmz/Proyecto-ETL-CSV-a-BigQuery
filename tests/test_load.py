@@ -14,6 +14,7 @@ from citibike_etl.load import (
     ensure_table,
     load_to_bigquery,
     resumen_particion,
+    verificar_carga,
 )
 
 CONFIG = BigQueryConfig(project_id="proyecto", dataset_id="citibike", table_id="trips")
@@ -73,6 +74,29 @@ def test_carga_espera_el_job_y_propaga_su_error(client, df):
     client.load_table_from_dataframe.return_value.result.side_effect = RuntimeError("fallo")
 
     with pytest.raises(RuntimeError, match="fallo"):
+        load_to_bigquery(df, CONFIG, 202602)
+
+
+def test_carga_devuelve_filas_e_inicio_segun_bigquery(client, df):
+    # Los dos datos vienen del job (relojes y contadores de BigQuery), no de
+    # la maquina que carga: asi un reloj local desfasado no afecta la
+    # verificacion posterior.
+    inicio = datetime(2026, 12, 16, 6, 20, tzinfo=timezone.utc)
+    job = client.load_table_from_dataframe.return_value
+    job.output_rows = 2
+    job.started = inicio
+
+    assert load_to_bigquery(df, CONFIG, 202602) == {"filas": 2, "inicio_carga": inicio}
+
+
+@pytest.mark.parametrize("dato", ["output_rows", "started"])
+def test_carga_falla_claro_si_bigquery_no_reporta_el_job(client, df, dato):
+    job = client.load_table_from_dataframe.return_value
+    job.output_rows = 2
+    job.started = datetime(2026, 12, 16, 6, 20, tzinfo=timezone.utc)
+    setattr(job, dato, None)
+
+    with pytest.raises(RuntimeError, match=dato):
         load_to_bigquery(df, CONFIG, 202602)
 
 
@@ -172,3 +196,35 @@ def test_resumen_particion_rechaza_meses_no_validos_sin_tocar_bigquery(client, m
         resumen_particion(client, CONFIG, month)
 
     client.query.assert_not_called()
+
+
+# --- Verificacion de una carga ----------------------------------------------
+
+INICIO = datetime(2026, 12, 16, 6, 20, tzinfo=timezone.utc)
+CARGA = {"filas": 1234, "inicio_carga": INICIO}
+
+
+def _huella(filas=1234, modificada=INICIO):
+    return {"filas": filas, "bytes": 999, "modificada": modificada}
+
+
+@pytest.mark.parametrize("modificada", [INICIO, datetime(2026, 12, 16, 6, 21, tzinfo=timezone.utc)])
+def test_verificar_carga_acepta_la_particion_que_escribio_la_carga(modificada):
+    verificar_carga(202606, _huella(modificada=modificada), CARGA)
+
+
+def test_verificar_carga_falla_si_la_particion_no_existe():
+    with pytest.raises(ValueError, match="202606 no existe"):
+        verificar_carga(202606, None, CARGA)
+
+
+def test_verificar_carga_falla_si_las_filas_no_coinciden():
+    with pytest.raises(ValueError, match="1233 filas.*1234"):
+        verificar_carga(202606, _huella(filas=1233), CARGA)
+
+
+def test_verificar_carga_falla_si_la_particion_es_anterior_a_la_carga():
+    antes = datetime(2026, 12, 13, 2, 0, tzinfo=timezone.utc)
+
+    with pytest.raises(ValueError, match="antes de que empezara la carga"):
+        verificar_carga(202606, _huella(modificada=antes), CARGA)

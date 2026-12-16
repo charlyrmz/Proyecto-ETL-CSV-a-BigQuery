@@ -86,12 +86,15 @@ def extract_and_clean(csv_paths: list[str]) -> pd.DataFrame:
     return df
 
 
-def run_pipeline(csv_paths: list[str], client: bigquery.Client | None = None) -> None:
+def run_pipeline(csv_paths: list[str], client: bigquery.Client | None = None) -> dict:
     """
     Corre el ETL de un mes completo: extrae, limpia, valida y carga.
 
     client se pasa tal cual a load_to_bigquery: desde la linea de comandos
     se omite; un orquestador como Airflow pasa el suyo.
+
+    Devuelve lo que devuelve load_to_bigquery ({"filas", "inicio_carga"}),
+    con lo que Airflow verifica despues la particion.
     """
     # Se valida antes de leer nada: si falta un archivo del mes, fallamos en
     # segundos y no despues de procesar un millon de filas.
@@ -109,8 +112,9 @@ def run_pipeline(csv_paths: list[str], client: bigquery.Client | None = None) ->
 
     logger.info("Iniciando carga a BigQuery")
     config = BigQueryConfig.from_env()
-    load_to_bigquery(clean_df, config, source_month, client=client)
+    carga = load_to_bigquery(clean_df, config, source_month, client=client)
     logger.info("Carga completada en %s (particion %s)", config.full_table_id, source_month)
+    return carga
 
 
 def run_month(

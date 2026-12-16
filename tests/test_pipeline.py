@@ -138,6 +138,13 @@ def test_run_pipeline_carga_el_mes_una_sola_vez(month_files, load):
     assert config.full_table_id == "proyecto.citibike.trips"
 
 
+def test_run_pipeline_devuelve_el_resultado_de_la_carga(month_files, load):
+    # Airflow lo pasa a la tarea que verifica la particion.
+    load.return_value = {"filas": 4, "inicio_carga": "inicio"}
+
+    assert run_pipeline(month_files(202505)) == {"filas": 4, "inicio_carga": "inicio"}
+
+
 def test_run_pipeline_pasa_el_cliente_a_la_carga(month_files, load):
     client = object()
     run_pipeline(month_files(202505), client=client)

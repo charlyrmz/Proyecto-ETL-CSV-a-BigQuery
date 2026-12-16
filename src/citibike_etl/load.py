@@ -143,12 +143,39 @@ def resumen_particion(client: bigquery.Client, config: BigQueryConfig, month: in
     }
 
 
+def verificar_carga(month: int, huella: dict | None, carga: dict) -> None:
+    """
+    Comprueba que la particion del mes es la que acaba de escribir una carga.
+
+    huella es la salida de resumen_particion y carga la de load_to_bigquery.
+    Falla (ValueError) si la particion no existe, si no tiene las filas que
+    escribio la carga o si se modifico por ultima vez antes de que la carga
+    empezara. Las dos horas vienen de BigQuery, asi que la comparacion no
+    depende del reloj de quien la llama.
+
+    Es independiente de Airflow a proposito: compararse con la hora de
+    inicio de la corrida fallaria en falso cuando se limpia (Clear) una
+    tarea, porque Airflow reinicia esa hora.
+    """
+    if huella is None:
+        raise ValueError(f"La particion {month} no existe en la tabla de viajes.")
+    if huella["filas"] != carga["filas"]:
+        raise ValueError(
+            f"La particion {month} tiene {huella['filas']} filas y la carga escribio {carga['filas']}."
+        )
+    if huella["modificada"] < carga["inicio_carga"]:
+        raise ValueError(
+            f"La particion {month} se modifico por ultima vez el {huella['modificada']}, "
+            f"antes de que empezara la carga ({carga['inicio_carga']}): la carga no la reemplazo."
+        )
+
+
 def load_to_bigquery(
     df: pd.DataFrame,
     config: BigQueryConfig,
     source_month: int,
     client: bigquery.Client | None = None,
-) -> None:
+) -> dict:
     """
     Carga un mes a BigQuery reemplazando solo la particion de ese mes.
 
@@ -167,6 +194,12 @@ def load_to_bigquery(
         Cliente de BigQuery ya creado. Desde la linea de comandos se omite
         y se crea uno con las credenciales del entorno; un orquestador como
         Airflow pasa el suyo, con las credenciales de su conexion.
+
+    Returns
+    -------
+    {"filas", "inicio_carga"}: filas que escribio el job y hora en que
+    empezo, ambas segun BigQuery. Sirven para verificar despues la
+    particion (ver verificar_carga) sin depender del reloj local.
     """
     if df.empty:
         # WRITE_TRUNCATE con cero filas vaciaria el mes ya cargado.
@@ -204,3 +237,11 @@ def load_to_bigquery(
         job_config=job_config,
     )
     job.result()  # Espera a que el job termine; lanza excepcion si fallo.
+
+    # Ambos datos llegan del servidor con el job terminado. Si faltara uno,
+    # se falla con un mensaje claro: la particion ya se cargo, pero no se
+    # podria verificar.
+    for dato in ("output_rows", "started"):
+        if getattr(job, dato) is None:
+            raise RuntimeError(f"BigQuery no reporto {dato} del job {job.job_id}; no se puede verificar la carga.")
+    return {"filas": job.output_rows, "inicio_carga": job.started}

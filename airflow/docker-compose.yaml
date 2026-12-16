@@ -108,9 +108,10 @@ services:
     <<: *airflow-common
     command: scheduler
     # Con LocalExecutor las tareas corren aqui: es el UNICO servicio que
-    # recibe la llave de GCP y los datos. Si un mes se pasa de memoria,
-    # Docker mata el contenedor con un error visible en vez de congelar
-    # WSL (un mes de verano pide ~3.6 GB; se ajusta tras medir).
+    # recibe la llave de GCP y los datos. Si un mes se pasa de memoria, el
+    # kernel mata el proceso de la tarea (la tarea falla con un error
+    # visible) en vez de congelar WSL. Un mes de verano llega a ~3.6 GB;
+    # el pico medido del contenedor en el backfill fue 3.96 GiB.
     mem_limit: 5g
     environment:
       <<: *airflow-common-env

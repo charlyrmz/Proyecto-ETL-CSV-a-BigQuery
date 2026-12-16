@@ -3,13 +3,17 @@
 Pipeline de extracción, transformación y carga (ETL) que toma los datos
 abiertos de viajes de Citi Bike, el sistema de bicicletas compartidas de
 Nueva York, los limpia con pandas y los carga a Google BigQuery en una
-tabla particionada por mes, con cargas idempotentes.
+tabla particionada por mes, con cargas idempotentes. Un DAG de Apache
+Airflow lo orquesta mes a mes: espera a que Citi Bike publique el mes, lo
+carga y verifica la partición. Repetir con Airflow el backfill de seis
+meses dejó la tabla idéntica, comprobado con una huella del contenido de
+cada partición.
 
 Es parte de mi portafolio de ingeniería de datos. El objetivo no es solo
 que el código funcione, sino documentar las decisiones de diseño detrás de
 cada etapa, verificadas con datos reales.
 
-**Stack:** Python · pandas · google-cloud-bigquery · BigQuery · matplotlib · pytest · GitHub Actions
+**Stack:** Python · pandas · google-cloud-bigquery · BigQuery · Apache Airflow · Docker · matplotlib · pytest · GitHub Actions
 
 <p align="center">
   <img src="docs/img/infografia_linkedin.png" alt="Promedio de viajes de Citi Bike por día a cada hora, junio–noviembre 2026: de lunes a viernes hay dos picos, 12,423 viajes a las 08:00 y 16,272 a las 17:00; en fin de semana un solo pico de 11,370 a las 14:00. 29.4 millones de viajes procesados, 73% en bici eléctrica, duración mediana de 9 minutos y 2,515 estaciones" width="600">
@@ -37,6 +41,40 @@ src/citibike_etl/
 ├── pipeline.py    # limpia archivo por archivo, valida el mes y carga; punto de entrada
 └── infografia.py  # consulta BigQuery y dibuja la imagen del README (extra opcional [viz])
 ```
+
+### Orquestación con Airflow
+
+El DAG `citibike_mensual` procesa un mes por corrida y solo orquesta: cada
+tarea llama a una función del paquete.
+
+```mermaid
+flowchart LR
+    S["esperar_publicacion<br/>sensor: HEAD al bucket cada 6 h"] --> D["descargar<br/>ZIP del mes"]
+    D --> E["extraer<br/>valida la lista del ZIP"]
+    E --> L["limpiar_y_cargar<br/>reemplaza trips$AAAAMM"]
+    L --> V["verificar_particion<br/>filas y fecha de la partición"]
+```
+
+Corre en Docker Compose con cuatro servicios: `postgres` (la base de
+metadatos de Airflow), `airflow-apiserver` (la interfaz, en
+`127.0.0.1:8080`), `airflow-dag-processor` (lee el DAG) y
+`airflow-scheduler`, que con LocalExecutor también ejecuta las tareas. Por
+eso el scheduler es el único que recibe la llave de Google Cloud y la
+carpeta de datos.
+
+```
+airflow/
+├── Dockerfile                  # imagen slim de Airflow 3.3.2 con el paquete instalado
+├── docker-compose.yaml         # postgres, api-server, scheduler y dag-processor (LocalExecutor)
+├── .env.example                # plantilla de airflow/.env: ruta de la llave y secretos locales
+├── dags/
+│   └── citibike_mensual.py     # el DAG
+└── tests/
+    └── test_dag_citibike.py    # pruebas del DAG; corren dentro de la imagen
+```
+
+La consulta que mide la huella del contenido de cada partición, con la que
+se demuestra la idempotencia, está en `docs/sql/huella_particiones.sql`.
 
 ## Fuente de datos
 
@@ -364,8 +402,210 @@ FROM (
 Con los ZIP ya descargados, los seis meses tardaron 13.7 minutos en mi
 equipo, entre 1.5 y 3 minutos por mes. Se cargaron corriendo `--month`
 seis veces en serie (ver "Cómo correrlo"). No agregué una opción
-`--months` porque el backfill orquestado lo hará Airflow llamando a la
-misma función mes por mes: serían dos implementaciones de lo mismo.
+`--months`: el backfill orquestado lo hace Airflow llamando a las mismas
+funciones mes por mes (ver "Backfill con Airflow"), y serían dos
+implementaciones de lo mismo.
+
+### Airflow en una laptop: LocalExecutor
+
+El docker-compose oficial de Airflow 3.3.2 usa CeleryExecutor: suma Redis,
+un worker y un triggerer, y pide al menos 4 GB para Docker. Aquí corre en
+una laptop con 7.4 GiB para Docker, donde la carga de un mes llega a casi
+4 GiB, así que lo reduje a LocalExecutor con cuatro servicios. Las tareas corren como
+subprocesos del scheduler, y no hace falta triggerer porque el DAG no usa
+tareas diferibles.
+
+Dos ajustes que salieron de la documentación:
+
+- **`PARALLELISM=2`.** En Linux, el LocalExecutor arranca de golpe tantos
+  procesos como indique `parallelism`, que por defecto es 32. El DAG corre
+  un mes a la vez, así que esos procesos solo ocuparían memoria.
+- **`mem_limit: 5g` en el scheduler.** Si un mes se pasa de memoria, el
+  kernel mata un proceso dentro del contenedor (lo esperable es el de la
+  tarea, que es el más grande) y la tarea falla con un error visible, en
+  vez de dejar sin memoria a toda la máquina.
+
+Memoria medida con `docker stats` cada 5 segundos: en reposo, los cuatro
+servicios suman ~690 MiB. Durante el backfill, el scheduler llegó a
+3.96 GiB con junio, el mes más grande, dentro de su límite de 5 GiB; los
+otros tres no pasaron de 0.3 GiB cada uno.
+
+### Seguridad del entorno de Airflow
+
+- **La llave de Google Cloud** se monta de solo lectura y solo en el
+  scheduler, que es donde corren las tareas. Nunca se copia a la imagen: su
+  ruta vive en `airflow/.env`, ignorado por git.
+- **`.dockerignore` es una lista blanca:** al construir la imagen solo
+  entran `pyproject.toml`, `README.md` y `src/`. Un `.env`, una llave o los
+  datos no pueden colarse aunque se agreguen archivos al repo.
+- **Sin secretos por defecto.** La clave de Fernet, el secreto de los JWT y
+  la contraseña de Postgres salen de `airflow/.env`. Si falta alguno, el
+  compose falla; el oficial, en cambio, usa `airflow_jwt_secret` cuando
+  falta el de los JWT.
+- **Solo en la propia máquina:** la interfaz escucha en `127.0.0.1` (el
+  compose oficial abre el puerto 8080 en todas las interfaces de red) y
+  Postgres no publica ningún puerto.
+
+### Imagen: pandas 2 sobre los constraints de Airflow
+
+Airflow se instala con un archivo de *constraints* que fija la versión de
+cada dependencia. Al compararlo con `pyproject.toml`, solo una choca:
+
+| Paquete | Airflow 3.3.2 fija | Este proyecto |
+|---|---|---|
+| pandas | `3.0.5` | `>=2.2,<3.0` |
+
+numpy, pyarrow, google-cloud-bigquery, db-dtypes, pandas-gbq y
+python-dotenv caen dentro de los rangos del proyecto.
+
+La imagen parte de la versión *slim* de Airflow (269 MB comprimida, contra
+661 MB de la normal), que solo trae cinco proveedores básicos
+(common-compat, common-io, common-sql, smtp y standard); la normal trae
+además, entre otros, el de Google, instalado con pandas 3. El núcleo de
+Airflow no depende de pandas, así que el `Dockerfile` usa los constraints
+oficiales cambiando solo la línea de pandas por `pandas==2.3.3`, la versión
+con la que se probó. Quitar la línea y dejar que pip eligiera la última 2.x
+haría que dos builds pudieran instalar versiones distintas. Si el cambio no
+se aplica, el build falla, y `pip check` lo hace fallar si alguna
+dependencia queda incompatible. A la imagen slim le faltaba el
+driver de Python para Postgres; se agrega con el extra
+`apache-airflow[postgres]`, cuyo proveedor no exige pandas.
+
+Descarté forzar pandas 2 sobre la imagen normal, porque podía romper los
+proveedores que ya traía instalados, y un entorno virtual aparte para las
+tareas (`@task.external_python`), que aquí sobra porque Airflow no usa
+pandas. Pasar el proyecto a pandas 3 queda en "Próximos pasos".
+
+### El DAG: un mes por intervalo de datos
+
+- **Timetable explícito.** En Airflow 3, `schedule="0 0 1 * *"` usa
+  `CronTriggerTimetable`, que no tiene intervalo de datos. Con
+  `CronDataIntervalTimetable`, la corrida del intervalo
+  [2026-06-01, 2026-07-01) procesa 202606 y se dispara el 2026-07-01.
+- **Esperar sin ocupar un proceso.** `esperar_publicacion` es un sensor en
+  modo *reschedule*: revisa cada 6 horas, hasta 25 días, y libera su
+  proceso entre revisiones. Usa `download.esta_publicado`, que solo toma un
+  404 como "todavía no publicado". Cualquier otro error (403, 500, sin red)
+  hace fallar la revisión y Airflow la reintenta hasta 6 veces, cada 30
+  minutos (aguanta unas 3 horas de caída); si contara como "no publicado",
+  un S3 caído dejaría al sensor esperando semanas sin avisar. Ojo: el
+  límite de 25 días es por intento, y cada reintento lo reinicia.
+- **Limpiar y cargar en una sola tarea.** Lo que una tarea le pasa a otra
+  viaja por XCom, que se guarda en la base de Airflow; el DataFrame limpio
+  de un mes ocupa ~2.5 GB, y el proceso completo llega a ~3.6 GB. Entre
+  tareas solo pasan el mes, rutas de archivos y un resumen de la carga.
+- **Verificar contra lo que reportó la carga.** `load_to_bigquery` devuelve
+  las filas que escribió el job y la hora en que empezó, las dos según
+  BigQuery. `verificar_particion` lee `INFORMATION_SCHEMA.PARTITIONS`
+  (consulta parametrizada) y `load.verificar_carga` falla si la partición
+  no existe, si no tiene esas filas o si se modificó antes de que empezara
+  el job. Como ambas horas vienen del reloj de BigQuery, un reloj local
+  desfasado no engaña a la verificación. La primera versión comparaba con
+  la hora de inicio de la corrida, y fallaba en falso (ver "Revisión del
+  DAG").
+- **Una carga a la vez, entre todas las corridas.** `max_active_runs=1`
+  evita dos corridas programadas juntas, que escribirían al mismo `.part`.
+  Pero un backfill no lo respeta: tiene su propio límite, 10 por defecto.
+  Por eso `limpiar_y_cargar` lleva `max_active_tis_per_dag=1`, que cuenta
+  las cargas de todas las corridas, backfills incluidos; las demás tareas
+  sí pueden adelantarse. Lo preferí a un *pool* de un lugar porque, si el
+  pool no existe, el scheduler nunca programa la tarea y solo lo avisa en
+  su log.
+- **Reintentos a la medida de cada tarea.** `descargar` reintenta 3 veces y
+  duplica la espera cada vez (`retry_exponential_backoff=2.0`: es un
+  multiplicador, y `True` vale 1.0, que deja la espera constante).
+  `extraer` no reintenta: un ZIP dañado se renombra a `.bad`, y un
+  reintento solo diría "archivo no encontrado"; se repite con Clear desde
+  `descargar`, que lo baja de nuevo.
+- **Disparo manual.** Sin `logical_date`, la corrida no tiene intervalo de
+  datos ni mes, y el sensor falla de inmediato con un mensaje que explica
+  qué hacer. Con `logical_date`, Airflow toma el último mes *completo*
+  antes de esa fecha: 2026-11-01 procesa 202610, no 202611. Para un mes
+  concreto es más claro un backfill de ese solo mes.
+- **Imports dentro de las tareas.** El dag-processor vuelve a leer el
+  archivo del DAG cada pocos segundos; si importara pandas y BigQuery al
+  inicio, cada lectura cargaría librerías que solo usan las tareas.
+- **Carpeta de datos explícita.** Con el paquete instalado en la imagen,
+  `config.RAW_DATA_DIR`, que se calcula desde la ubicación del paquete,
+  apunta dentro de `site-packages`. El DAG pasa siempre
+  `/opt/airflow/data/raw`, montada desde `data/raw`.
+
+### Backfill con Airflow: idempotencia demostrada
+
+Repetí el backfill de 202606 a 202611 con `airflow backfill create
+--max-active-runs 1` y el DAG del commit 7549fa4, anterior a las
+correcciones de la sección siguiente. Cada carga reemplaza su partición
+completa, así que la tabla debía quedar igual.
+
+**Primero, el orden.** El DAG nace pausado, y no encontré en la
+documentación si un backfill avanza con el DAG pausado. Leyendo el scheduler de Airflow
+3.3.2 encontré dos cosas:
+
+1. Solo pone en cola tareas de DAGs no pausados: con el DAG pausado, el
+   backfill crea sus corridas pero no avanza.
+2. Antes de crear una corrida programada, revisa si ya existe una con la
+   misma fecha lógica; si existe, no la crea.
+
+El orden correcto es crear el backfill con el DAG pausado y después
+despausarlo. Al revés, despausar crearía de inmediato la corrida programada
+de noviembre, porque su hora ya pasó. Correría junto al backfill, porque
+Airflow cuenta por separado la concurrencia de los backfills, y dos meses a
+la vez no caben en memoria. Con este orden no se creó ninguna corrida extra.
+
+**La prueba.** Antes y después medí una huella del contenido de cada
+partición (`docs/sql/huella_particiones.sql`): cada fila se convierte a
+JSON, se le saca un hash de 64 bits (`FARM_FINGERPRINT`) y los hashes se
+combinan con XOR, que no depende del orden. Si cambia una sola fila,
+cambia la huella.
+
+| Partición | Filas | Bytes | Huella (antes = después) | Última modificación |
+|---|---|---|---|---|
+| 202606 | 5,384,468 | 908,274,476 | `-4252695493831640524` | 13 dic → 16 dic |
+| 202607 | 4,993,137 | 842,088,449 | `-2287047078316316849` | 13 dic → 16 dic |
+| 202608 | 5,246,236 | 886,096,003 | `-859929189127802243` | 13 dic → 16 dic |
+| 202609 | 4,982,855 | 841,046,602 | `2736577068950620895` | 13 dic → 16 dic |
+| 202610 | 5,088,365 | 873,277,713 | `7279658917696144894` | 13 dic → 16 dic |
+| 202611 | 3,729,718 | 639,245,380 | `-2029921948128149385` | 13 dic → 16 dic |
+
+Las seis particiones se reescribieron y quedaron idénticas: mismas filas,
+mismos `ride_id` distintos, mismos bytes y misma huella. Las seis corridas
+tardaron 17.3 minutos, entre 2:08 y 3:14 por mes.
+
+<p align="center">
+  <img src="docs/img/airflow_backfill.png" alt="Interfaz de Airflow con el DAG citibike_mensual: las seis corridas del backfill, de junio a noviembre de 2026, con sus cinco tareas en verde y cero tareas o ejecuciones fallidas. La gráfica muestra que todas entraron a la cola al mismo tiempo y corrieron una por una" width="800">
+</p>
+
+<p align="center"><em>Las seis corridas del backfill en la interfaz de Airflow. Las horas aparecen en la zona horaria del navegador (UTC−6); el tiempo en cola crece de una corrida a la siguiente porque el backfill las crea todas juntas y corren de una en una.</em></p>
+
+### Revisión del DAG: tres fallas en usos no probados
+
+Una revisión independiente del DAG de 7549fa4 (ver "Cómo se construyó")
+encontró tres fallas en usos que el backfill no ejercitaba. Las comprobé en
+el código de Airflow 3.3.2 antes de corregirlas:
+
+| Uso | Qué pasaba | Corrección |
+|---|---|---|
+| Disparo manual sin `logical_date` | La corrida no tiene intervalo de datos y el sensor fallaba con un `AttributeError` confuso | Falla de inmediato, sin reintentos, con un mensaje que explica qué fecha usar |
+| Clear de una tarea | Airflow reinicia la hora de inicio de la corrida (o la deja vacía), y `verificar_particion` fallaba en falso | Compara con las filas y la hora de inicio que reporta el job de carga |
+| Backfill sin `--max-active-runs 1` | El backfill permite 10 corridas a la vez, y dos cargas juntas no caben en los 5 GiB del contenedor | `max_active_tis_per_dag=1` en `limpiar_y_cargar` |
+
+**Validación con una corrida real.** Con el DAG corregido repetí el backfill
+de 202610 y 202611, esta vez con `--max-active-runs 2` a propósito:
+
+- Las dos corridas descargaron y extrajeron al mismo tiempo, pero las
+  cargas no se enciman: la de noviembre corrió de 07:25:20 a 07:27:13 UTC,
+  y la de octubre esperó (su extracción terminó a las 07:25:22) y corrió de
+  07:27:14 a 07:30:14. El scheduler llegó a 3.69 GiB.
+- `verificar_particion` encontró en cada partición las filas que reportó su
+  job (3,729,718 y 5,088,365) y una hora de modificación posterior al
+  inicio del job (en noviembre, 07:27:08 contra 07:26:51).
+- Después hice Clear solo de `verificar_particion` de noviembre. La corrida
+  volvió a empezar a las 07:32:32, cinco minutos después de la carga: la
+  versión anterior habría fallado, y la nueva pasó.
+- Un disparo manual sin `logical_date` falló en el sensor al primer
+  intento, sin reintentos y sin tocar datos.
+- Las huellas de los dos meses quedaron idénticas a las de la tabla de
+  arriba.
 
 ## Cómo correrlo
 
@@ -430,7 +670,54 @@ done
 Los meses van en serie y no en paralelo porque cada uno usa hasta ~3.6 GB
 de RAM (ver "Memoria: un archivo a la vez").
 
-### 5. Regenerar la infografía
+### 5. Orquestar con Airflow
+
+Requiere unos 6 GiB de memoria para Docker: el scheduler tiene un límite
+de 5 GiB y los otros tres servicios ocupan cerca de 0.6 GiB. Desde la raíz
+del repo:
+
+1. Copia `airflow/.env.example` como `airflow/.env` y completa la ruta
+   absoluta a tu llave, tu proyecto y tres secretos locales (la plantilla
+   trae los comandos para generarlos).
+2. Construye la imagen y levanta los servicios:
+
+```bash
+docker compose -f airflow/docker-compose.yaml up -d --build
+```
+
+La interfaz queda en http://127.0.0.1:8080 con el usuario `admin`; la
+contraseña se genera sola en
+`airflow/config/simple_auth_manager_passwords.json.generated`.
+
+3. Corre el backfill **en este orden**: primero se crea con el DAG pausado
+   y luego se despausa (ver "Backfill con Airflow"):
+
+```bash
+docker compose -f airflow/docker-compose.yaml exec airflow-scheduler \
+  airflow backfill create --dag-id citibike_mensual \
+  --from-date 2026-06-01 --to-date 2026-11-01 --max-active-runs 1
+docker compose -f airflow/docker-compose.yaml exec airflow-scheduler \
+  airflow dags unpause citibike_mensual
+```
+
+Para repetir meses que ya tienen corrida, agrega `--reprocess-behavior
+completed`; sin esa opción, el backfill se salta los meses ya completados.
+Para un solo mes, usa la misma fecha en `--from-date` y `--to-date`.
+
+4. Al terminar, pausa el DAG si no quieres que espere al mes siguiente, y
+   apaga los servicios. `down` conserva la base de Airflow; `down -v` la
+   borra.
+
+```bash
+docker compose -f airflow/docker-compose.yaml exec airflow-scheduler \
+  airflow dags pause citibike_mensual
+docker compose -f airflow/docker-compose.yaml down
+```
+
+`airflow dags pause` imprime el estado que tenía el DAG antes del cambio:
+que muestre `False` no significa que no se pausó.
+
+### 6. Regenerar la infografía
 
 Con la tabla ya cargada, consulta BigQuery (1.6 GiB procesados para los
 seis meses, medidos con un *dry run*; dentro de la cuota gratuita) y
@@ -446,10 +733,18 @@ ningún error. Al terminar imprime el texto alternativo de la imagen con
 las cifras nuevas; pégalo en el `alt` de la imagen al inicio de este README
 para que no se quede con datos viejos.
 
-### 6. Correr las pruebas
+### 7. Correr las pruebas
 
 ```bash
 pytest -v
+```
+
+Las pruebas del DAG necesitan Airflow, así que corren dentro de la imagen
+(primero hay que construirla, como en el paso 5):
+
+```bash
+docker run --rm -v "$PWD/airflow:/proyecto:ro" --entrypoint bash citibike-airflow:3.3.2 \
+  -c 'pip install -q "pytest>=9.0.3,<10" && cd /tmp && python -m pytest /proyecto/tests'
 ```
 
 Las pruebas usan un CSV pequeño e inventado (`tests/fixtures/sample_trips.csv`)
@@ -474,9 +769,22 @@ Dependabot propone cada semana actualizaciones de dependencias y de acciones.
 
 ## Próximos pasos
 
-- Orquestación con Apache Airflow (programación, reintentos, monitoreo),
-  demostrada repitiendo el backfill de 202606 a 202611: una segunda corrida
-  debe dejar la tabla igual.
+- Medir el pipeline con pandas 3: permitiría usar los constraints de
+  Airflow sin editarlos, y su tipo de texto respaldado por pyarrow podría
+  bajar la memoria (hay que medirlo).
+- Quitar Python 3.10 de la matriz del CI: dejó de tener soporte en octubre
+  de 2026.
+- Alertas cuando falle una corrida del DAG (por ejemplo, un correo o un
+  mensaje desde un callback de Airflow).
+- Caché de las capas de Docker en el CI, para que el job del DAG no
+  reconstruya la imagen completa en cada push.
+- Fijar las imágenes de Docker por *digest* y agregar el ecosistema
+  `docker` a Dependabot, para que sus actualizaciones también pasen por
+  revisión.
+- Borrar los CSV de `data/raw` después de cargar un mes: hoy se quedan
+  ocupando cientos de MB por mes.
+- Que el sensor calcule su límite desde el fin del intervalo de datos: hoy
+  cada reintento reinicia los 25 días.
 - Soporte para los ZIP anuales de antes de 2024, que tienen otra estructura.
 - Guardar el ETag de cada ZIP para detectar si Citi Bike vuelve a publicar
   un mes con el mismo tamaño (hoy solo se compara el tamaño).
@@ -523,6 +831,22 @@ el pipeline contra datos reales y cuestionar los resultados:
 - **Medir antes de optimizar:** para un mes de verano, la optimización que
   parecía obvia (texto con pyarrow) no bajó el pico de memoria; procesar
   archivo por archivo sí, de 5.0 a 3.6 GB.
+- **Leer el código cuando la documentación no alcanza:** no encontré en la
+  documentación de Airflow si un backfill avanza con el DAG pausado. Leer
+  el scheduler dio la respuesta y el orden correcto, y la corrida lo
+  confirmó: seis corridas, ninguna extra.
+- **Revisar lo que no se probó:** el backfill salió perfecto, pero una
+  revisión independiente del DAG encontró tres fallas en usos que nadie
+  había probado: el disparo manual, el Clear de una tarea y un backfill sin
+  límite de corridas. Una segunda revisión, solo de las correcciones,
+  encontró una más: el mensaje nuevo para el disparo manual indicaba una
+  fecha que procesaba el mes anterior. Las cuatro se comprobaron en el
+  código de Airflow, se cubrieron con pruebas y se validaron con una
+  corrida real.
+- **Orquestación de agentes:** practiqué repartir el trabajo entre
+  agentes. Uno implementó dos funciones con sus pruebas mientras se
+  escribía el DAG, con una especificación cerrada y revisión de su entrega
+  antes de integrarla.
 
 Cada una de estas decisiones está documentada en este README, en el código
 y cubierta por pruebas.

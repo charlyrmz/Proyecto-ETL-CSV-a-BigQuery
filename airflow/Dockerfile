@@ -14,18 +14,22 @@ COPY --chown=airflow:root pyproject.toml README.md /tmp/citibike-etl/
 COPY --chown=airflow:root src /tmp/citibike-etl/src
 
 # Se usan los constraints oficiales de Airflow 3.3.2 (vienen dentro de
-# la imagen) MENOS la linea de pandas: Airflow fija pandas==3.0.5 y el
-# proyecto fija pandas<3. El nucleo de Airflow no depende de pandas,
-# asi que pip elige pandas 2.x sin romper nada; `pip check` lo confirma
-# y hace fallar el build si alguna dependencia queda incompatible.
+# la imagen) con la linea de pandas CAMBIADA: Airflow fija pandas==3.0.5
+# y el proyecto fija pandas<3. El nucleo de Airflow no depende de pandas,
+# asi que se fija pandas==2.3.3 (la version con la que se probo) en vez
+# de dejar que pip elija la ultima 2.x: asi el build es reproducible.
+# grep comprueba que el cambio se hizo (si el archivo cambiara de
+# formato, el build falla), y `pip check` hace fallar el build si alguna
+# dependencia queda incompatible.
 #
 # El extra [postgres] trae el driver (psycopg2) para la base de metadatos:
 # la imagen slim trae las librerias de sistema, pero no el driver de
 # Python. Ese proveedor no exige pandas (solo como extra opcional).
-RUN grep -v '^pandas==' "${HOME}/constraints.txt" > /tmp/constraints-sin-pandas.txt \
+RUN sed 's/^pandas==.*/pandas==2.3.3/' "${HOME}/constraints.txt" > /tmp/constraints-pandas2.txt \
+    && grep -qx 'pandas==2.3.3' /tmp/constraints-pandas2.txt \
     && pip install --no-cache-dir \
         "apache-airflow[postgres]==${AIRFLOW_VERSION}" \
         /tmp/citibike-etl \
-        --constraint /tmp/constraints-sin-pandas.txt \
+        --constraint /tmp/constraints-pandas2.txt \
     && pip check \
-    && rm -rf /tmp/citibike-etl /tmp/constraints-sin-pandas.txt
+    && rm -rf /tmp/citibike-etl /tmp/constraints-pandas2.txt

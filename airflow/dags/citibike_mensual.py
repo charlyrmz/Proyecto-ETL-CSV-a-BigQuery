@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from airflow.sdk import CronDataIntervalTimetable, PokeReturnValue, dag, task
+from airflow.sdk.exceptions import AirflowFailException
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,16 @@ def mes_del_intervalo(inicio: datetime) -> int:
     return inicio.year * 100 + inicio.month
 
 
+def carga_a_xcom(carga: dict) -> dict:
+    """Resultado de run_pipeline en forma de texto para XCom (fecha en ISO 8601)."""
+    return {"filas": carga["filas"], "inicio_carga": carga["inicio_carga"].isoformat()}
+
+
+def carga_desde_xcom(mensaje: dict) -> dict:
+    """Inverso de carga_a_xcom: la fecha conserva su zona horaria (UTC)."""
+    return {"filas": mensaje["filas"], "inicio_carga": datetime.fromisoformat(mensaje["inicio_carga"])}
+
+
 # Los imports del paquete (pandas, BigQuery) van DENTRO de cada tarea: el
 # dag-processor vuelve a leer este archivo cada pocos segundos, y si los
 # importara aqui cada lectura cargaria librerias pesadas que solo usan las
@@ -42,7 +53,13 @@ def mes_del_intervalo(inicio: datetime) -> int:
 @task.sensor(
     mode="reschedule",
     poke_interval=timedelta(hours=6),
+    # Ojo: el limite es POR INTENTO. Cada reintento (abajo) empieza a contar
+    # de nuevo, asi que un error de red tardio puede alargar la espera.
     timeout=timedelta(days=25),
+    # Un error de red hace fallar la revision; con 6 reintentos cada 30 min
+    # la corrida aguanta una caida de S3 o de la red de unas 3 horas.
+    retries=6,
+    retry_delay=timedelta(minutes=30),
 )
 def esperar_publicacion(data_interval_start=None) -> PokeReturnValue:
     """
@@ -53,14 +70,30 @@ def esperar_publicacion(data_interval_start=None) -> PokeReturnValue:
     backfill de meses viejos pasa en la primera revision. Un error de red
     o de S3 hace fallar la revision (y se reintenta), no se confunde con
     "todavia no publicado".
+
+    Una corrida disparada a mano sin logical_date no tiene intervalo de
+    datos, y por lo tanto no tiene mes: falla de inmediato, sin reintentos.
+    Con logical_date, Airflow toma el ultimo mes COMPLETO antes de esa
+    fecha: 2026-11-01 procesa 202610, no 202611.
     """
+    if data_interval_start is None:
+        raise AirflowFailException(
+            "La corrida no tiene intervalo de datos, asi que no tiene mes. Para un mes "
+            "concreto usa `airflow backfill create --from-date 2026-11-01 --to-date "
+            "2026-11-01`; si la disparas a mano, el logical_date debe caer en el mes "
+            "SIGUIENTE: 2026-12-01 procesa 202611."
+        )
+
     from citibike_etl.download import esta_publicado
 
     mes = mes_del_intervalo(data_interval_start)
     return PokeReturnValue(is_done=esta_publicado(mes), xcom_value=mes)
 
 
-@task(retries=3, retry_delay=timedelta(minutes=2), retry_exponential_backoff=True)
+# retry_exponential_backoff es un multiplicador: 2.0 duplica la espera en
+# cada reintento (~2, 4, 8 min; Airflow le suma una variacion aleatoria).
+# Con True (1.0) la espera seria constante.
+@task(retries=3, retry_delay=timedelta(minutes=2), retry_exponential_backoff=2.0)
 def descargar(mes: int) -> str:
     """Descarga el ZIP (lo salta si ya esta completo). Por XCom solo viaja la ruta."""
     from citibike_etl.download import download_month
@@ -68,52 +101,60 @@ def descargar(mes: int) -> str:
     return str(download_month(mes, raw_dir=RAW_DIR))
 
 
-@task
+@task(retries=0)
 def extraer(zip_path: str, mes: int) -> list[str]:
-    """Valida la lista de archivos del ZIP y extrae sus CSV."""
+    """
+    Valida la lista de archivos del ZIP y extrae sus CSV.
+
+    Sin reintentos: si el ZIP esta danado, extract_month lo renombra a .bad
+    y un reintento solo diria "archivo no encontrado". Para repetirlo se
+    limpia (Clear) desde descargar, que baja el ZIP de nuevo.
+    """
     from citibike_etl.download import extract_month
 
     return [str(path) for path in extract_month(Path(zip_path), mes)]
 
 
-@task(execution_timeout=timedelta(hours=1))
-def limpiar_y_cargar(csv_paths: list[str]) -> None:
+# max_active_tis_per_dag=1: una sola carga a la vez entre TODAS las
+# corridas del DAG. Un backfill no respeta max_active_runs del DAG (usa el
+# suyo, 10 por defecto), y dos meses a la vez no caben en la memoria del
+# contenedor. Las demas tareas si pueden adelantarse: gastan poca memoria.
+# multiple_outputs=False: con "-> dict" Airflow lo infiere en True y guarda
+# un XCom extra por cada clave del dict.
+@task(execution_timeout=timedelta(hours=1), max_active_tis_per_dag=1, multiple_outputs=False)
+def limpiar_y_cargar(csv_paths: list[str]) -> dict:
     """
     Limpia el mes completo y reemplaza su particion en BigQuery.
 
-    Es una sola tarea a proposito: el DataFrame de un mes (~3.6 GB en
-    memoria) no puede pasar de una tarea a otra por XCom.
+    Es una sola tarea a proposito: el proceso llega a ~3.6 GB de memoria y
+    el DataFrame del mes no puede pasar de una tarea a otra por XCom. Por
+    XCom solo viajan las filas cargadas y la hora de inicio del job.
     """
     from citibike_etl.pipeline import run_pipeline
 
-    run_pipeline(csv_paths)
+    return carga_a_xcom(run_pipeline(csv_paths))
 
 
-@task
-def verificar_particion(mes: int, dag_run=None) -> dict:
+@task(multiple_outputs=False)
+def verificar_particion(mes: int, carga: dict) -> dict:
     """
-    Comprueba que ESTA corrida escribio la particion del mes.
+    Comprueba que la particion del mes es la que escribio limpiar_y_cargar.
 
-    Falla si la particion no existe, si esta vacia o si se modifico por
-    ultima vez antes de que empezara la corrida (la carga no la toco).
+    Compara la particion con lo que reporto el job de carga: mismas filas
+    y modificada despues de que empezo el job (ver load.verificar_carga).
+    No usa la hora de inicio de la corrida: Airflow la reinicia al limpiar
+    (Clear) una tarea, y la verificacion fallaria en falso.
     Devuelve la huella (filas, bytes, ultima modificacion) para el log.
     """
     from google.cloud import bigquery
 
     from citibike_etl.config import BigQueryConfig
-    from citibike_etl.load import resumen_particion
+    from citibike_etl.load import resumen_particion, verificar_carga
 
     config = BigQueryConfig.from_env()
     client = bigquery.Client(project=config.project_id, location=config.location)
     huella = resumen_particion(client, config, mes)
-
-    if huella is None or huella["filas"] == 0:
-        raise ValueError(f"La particion {mes} no existe o esta vacia en {config.full_table_id}.")
-    if huella["modificada"] < dag_run.start_date:
-        raise ValueError(
-            f"La particion {mes} se modifico por ultima vez el {huella['modificada']}, "
-            f"antes de que empezara la corrida ({dag_run.start_date}): la carga no la reemplazo."
-        )
+    verificar_carga(mes, huella, carga_desde_xcom(carga))
 
     resultado = {
         "mes": mes,
@@ -135,8 +176,9 @@ def verificar_particion(mes: int, dag_run=None) -> dict:
     # Los meses pasados se cargan con `airflow backfill create`, no solos al
     # activar el DAG.
     catchup=False,
-    # Una corrida a la vez: dos corridas del mismo mes escribirian al mismo
-    # .part, y cada mes pide ~3.6 GB de RAM.
+    # Una corrida programada a la vez: dos corridas del mismo mes escribirian
+    # al mismo .part. Ojo: el backfill no respeta este valor (ver
+    # limpiar_y_cargar); se le pasa --max-active-runs 1.
     max_active_runs=1,
     default_args={"retries": 2, "retry_delay": timedelta(minutes=5)},
     tags=["citibike", "bigquery"],
@@ -147,9 +189,7 @@ def citibike_mensual():
     zip_path = descargar(mes)
     csv_paths = extraer(zip_path, mes)
     carga = limpiar_y_cargar(csv_paths)
-    # verificar_particion recibe el mes del sensor, no de la carga: la
-    # dependencia se declara a mano para que corra despues de cargar.
-    carga >> verificar_particion(mes)
+    verificar_particion(mes, carga)
 
 
 citibike_mensual()
